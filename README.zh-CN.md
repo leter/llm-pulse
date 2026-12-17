@@ -1,19 +1,35 @@
 # LLM Pulse
 
-**零配置、极简直观的本机 LLM 与 Linux GPU 实时监控（Web + 终端 TUI 双形态）**
+**零配置、极简直观的本机 LLM 与 Linux GPU 实时监控（Web + 终端 TUI 双形态）——原生适配 NVIDIA DGX Spark（GB10 / Blackwell / ARM64 统一内存）与常规独立 NVIDIA 显卡。**
 
 [English](README.md) · 简体中文
 
-![LLM Pulse 界面预览](docs/screenshot-zh.png)
+![LLM Pulse 中文实时监控界面（NVIDIA DGX Spark GB10 实拍）](docs/screenshot-zh.png)
+
+<details>
+<summary>预览：英文界面（按 L 或点击右上角 中 / EN 一键切换）</summary>
+
+![LLM Pulse English Dashboard](docs/screenshot-en.png)
+
+</details>
 
 ## 核心特点
 
+- **原生兼容 NVIDIA DGX Spark（GB10）与独显**：自动识别 **统一内存架构**（DGX Spark GB10、Grace Blackwell、GH200，完美解决 `nvidia-smi` 显存显示 `Not Supported` 的问题）与 **独立显存 GPU**（RTX 20/30/40/50、A100、H100、L40S），同时支持 `ARM64` 与 `x86_64`。
 - **零配置全自动发现**：通过 `/proc/net/tcp{,6}` 扫描本机监听端口（无需 root、无需挂载 `docker.sock`），宿主机进程与 Docker 映射容器均自动发现、停服自动下线。
-- **多推理后端统一支持**：自动识别 **vLLM**、**SGLang**、**llama.cpp**、**Strata** 与 **Ollama**。
-- **极简单屏暗黑风格**：告别杂乱图表与多级菜单，一屏直看生成/预填充 `tok/s`、KV 缓存、前缀缓存命中、投机解码、GPU 负载/温度/功耗、统一内存或独立显存、CPU、磁盘 I/O 及最近推理记录。
-- **内置中英文一键切换**：网页右上角点 `中 / EN` 或按 `L` 即刻切换，终端 TUI 同样按 `L` 实时切换。
-- **原生兼容统一内存与独显**：已在 **NVIDIA DGX Spark（GB10 / ARM64 统一内存）** 与常规独立 NVIDIA 显卡上适配。
+- **多推理后端统一支持**：自动识别 **vLLM**、**SGLang**、**llama.cpp（`llama-server`）**、**Strata** 与 **Ollama**，实时展示生成/预填充 `tok/s`、KV 缓存、前缀缓存命中率、投机解码倍率及最近推理批次。
+- **极简单屏暗黑风格**：无需部署 Prometheus / Grafana，告别杂乱图表与多级菜单，网页与终端 TUI 一屏直看所有核心指标。
+- **内置中英文一键切换**：网页右上角点 `中 / EN`、按 `L` 或访问 `?lang=en` / `?lang=zh` 即刻切换；终端 TUI 同样按 `L` 实时切换。
 - **极致轻量与安全**：后台常驻仅 ~30 MiB 内存；内置离线自托管 `JetBrains Mono` 字体；默认仅监听 `127.0.0.1`，支持按内网网段白名单放行。
+
+## 支持的硬件与推理引擎
+
+| 类别 | 支持范围 |
+| --- | --- |
+| **统一内存平台** | NVIDIA DGX Spark（**GB10 / Blackwell / ARM64**）、NVIDIA GH200 / Grace Hopper |
+| **独立显卡** | NVIDIA GeForce RTX 20 / 30 / 40 / 50 系列、A100 / H100 / L40S（基于 NVML） |
+| **LLM 推理引擎** | **vLLM**、**SGLang**、**llama.cpp**（`--metrics`）、**Strata**、**Ollama** |
+| **系统与架构** | Linux `x86_64` 与 `arm64`（`aarch64`），Python 3.10+ |
 
 ---
 

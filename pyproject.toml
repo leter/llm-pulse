@@ -10,7 +10,26 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
-keywords = ["vllm", "sglang", "llama-cpp", "ollama", "llm", "monitor", "gpu", "nvidia", "dgx-spark", "tui"]
+keywords = [
+  "vllm",
+  "sglang",
+  "llama-cpp",
+  "ollama",
+  "strata",
+  "llm",
+  "llm-monitoring",
+  "token-throughput",
+  "gpu-monitor",
+  "nvidia",
+  "dgx-spark",
+  "nvidia-dgx-spark",
+  "gb10",
+  "blackwell",
+  "unified-memory",
+  "arm64",
+  "tui",
+  "dashboard",
+]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",

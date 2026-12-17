@@ -1,25 +1,41 @@
 # LLM Pulse
 
-**Minimalist, zero-config real-time Web + TUI monitor for local LLM servers and Linux GPUs.**
+**Zero-config, minimalist real-time Web + TUI monitor for local LLM servers (`vLLM`, `SGLang`, `llama.cpp`, `Strata`, `Ollama`) and Linux GPUs — built and tested on NVIDIA DGX Spark (GB10 / Blackwell / ARM64 unified memory) and discrete NVIDIA GPUs.**
 
 English · [简体中文](README.zh-CN.md)
 
-![LLM Pulse Dashboard](docs/screenshot-zh.png)
+![LLM Pulse English Dashboard on NVIDIA DGX Spark GB10](docs/screenshot-en.png)
+
+<details>
+<summary>Preview: Live generation &amp; Chinese UI (50.7 tok/s on NVIDIA DGX Spark GB10)</summary>
+
+![LLM Pulse Chinese Dashboard Live Generation](docs/screenshot-zh.png)
+
+</details>
 
 ## Why LLM Pulse?
 
-- **Zero-config auto-discovery** — scans local listening ports via `/proc/net/tcp{,6}` (no root, no `docker.sock` required) to discover both host processes and Docker-mapped containers automatically.
-- **Multi-backend support** — auto-detects **vLLM**, **SGLang**, **llama.cpp**, **Strata**, and **Ollama**.
-- **Strata-inspired single-screen UI** — zero cluttered tabs or Grafana noise; shows live decode/prefill `tok/s`, KV cache, prefix cache hit rate, speculative decoding, GPU load/temp/power, unified or discrete memory, CPU, disk I/O, and recent burst throughput on one crisp screen.
-- **Built-in bilingual toggle (ZH / EN)** — press `L` or click `中 / EN` in both the Web UI and terminal TUI.
-- **Unified & discrete GPU ready** — tested on **NVIDIA DGX Spark (GB10, ARM64 unified memory)** as well as discrete NVIDIA GPUs (`x86_64` / `arm64`).
-- **Tiny footprint** — ~30 MiB memory, self-hosted `JetBrains Mono` fonts (works 100% offline in LAN), strict CSP, loopback-only by default.
+- **Built for NVIDIA DGX Spark (GB10) & discrete GPUs** — automatically detects **unified memory architectures** (NVIDIA DGX Spark GB10, Grace Blackwell, GH200 where `nvidia-smi` reports `Memory-Usage: Not Supported`) and **discrete VRAM GPUs** (GeForce RTX 20/30/40/50, A100, H100, L40S), on both `linux/arm64` and `linux/x86_64`.
+- **Zero-config auto-discovery** — scans local listening ports via `/proc/net/tcp{,6}` (no root, no `docker.sock` required) to discover both bare-metal host processes and Docker-mapped containers automatically.
+- **Multi-backend LLM telemetry** — live token throughput (`tok/s`), computed prefill speed, KV cache usage, prefix cache hit rate, speculative decoding acceptance, and recent request bursts across **vLLM**, **SGLang**, **llama.cpp (`llama-server`)**, **Strata**, and **Ollama**.
+- **Strata-inspired single-screen minimalism** — no Prometheus, no Grafana, no cluttered multi-tab noise. Everything fits cleanly on one screen in both the browser and terminal TUI.
+- **Instant EN / ZH bilingual toggle** — click `EN / 中`, press `L`, or append `?lang=en` / `?lang=zh` to the URL.
+- **Tiny & secure** — ~30 MiB RAM footprint, self-hosted `JetBrains Mono` variable fonts (works 100% offline in LAN), strict CSP, loopback-only by default with CIDR allowlist support.
+
+## Supported Hardware & Engines
+
+| Category | Supported |
+| --- | --- |
+| **Unified Memory SoCs** | NVIDIA DGX Spark (**GB10 / Blackwell / ARM64**), NVIDIA GH200 / Grace Hopper |
+| **Discrete GPUs** | NVIDIA GeForce RTX 20 / 30 / 40 / 50 series, Tesla / A100 / H100 / L40S (via NVML) |
+| **LLM Inference Engines** | **vLLM**, **SGLang**, **llama.cpp** (`llama-server --metrics`), **Strata**, **Ollama** |
+| **OS / Architecture** | Linux `x86_64` and `arm64` (`aarch64`), Python 3.10+ |
 
 ---
 
 ## Quick Start
 
-### Option 1: Install via `pip` / `pipx` / `uvx`
+### Option 1: Install via `pipx` / `pip`
 
 ```bash
 # Install directly from GitHub
@@ -29,7 +45,7 @@ pipx install git+https://github.com/leter/llm-pulse.git
 pip install git+https://github.com/leter/llm-pulse.git
 ```
 
-Start the web dashboard (default `http://127.0.0.1:3001/`):
+Start the web dashboard (default `http://127.0.0.1:3001/?lang=en`):
 
 ```bash
 llm-pulse serve
@@ -38,8 +54,8 @@ llm-pulse serve
 Open the interactive terminal TUI:
 
 ```bash
-llm-pulse tui          # Chinese by default, press L to toggle English
-llm-pulse tui --lang en
+llm-pulse tui --lang en   # press L anytime to switch EN / ZH
+llm-pulse tui             # Chinese default
 ```
 
 ### Option 2: One-line Linux installer (with `systemd --user` auto-start)
@@ -86,7 +102,7 @@ All settings can be passed via CLI flags (`llm-pulse serve --help`) or environme
 - `1–9` — Switch focused model / engine
 - `Space` — Pause / resume polling
 - `r` — Refresh immediately
-- `L` — Toggle Chinese / English
+- `L` — Toggle English / Chinese
 - `q` — Quit TUI
 
 ## License

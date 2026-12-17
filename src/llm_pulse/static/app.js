@@ -174,6 +174,8 @@
 
   function loadLang() {
     try {
+      const q = new URLSearchParams(window.location.search).get('lang');
+      if (q === 'zh' || q === 'en') return q;
       const saved = localStorage.getItem(LANG_KEY);
       if (saved === 'zh' || saved === 'en') return saved;
     } catch (_e) {
