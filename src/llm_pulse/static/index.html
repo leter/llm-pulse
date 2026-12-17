@@ -1,0 +1,677 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LLM Pulse · 实时监控</title>
+  <style>
+    @font-face {
+      font-family: "JetBrains Mono";
+      font-style: normal;
+      font-weight: 400 700;
+      font-display: swap;
+      src: url("/fonts/jetbrains-mono-latin-ext.woff2") format("woff2");
+      unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+    }
+    @font-face {
+      font-family: "JetBrains Mono";
+      font-style: normal;
+      font-weight: 400 700;
+      font-display: swap;
+      src: url("/fonts/jetbrains-mono-latin.woff2") format("woff2");
+      unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+    }
+
+    :root {
+      --shell: #101519;
+      --surface: #141b20;
+      --surface-hover: #182128;
+      --border: #253039;
+      --border-soft: rgba(37, 48, 57, 0.55);
+      --border-active: rgba(31, 209, 149, 0.42);
+      --text: #eff4f7;
+      --muted: #98aab7;
+      --dim: #7f92a0;
+      --green: #1fd195;
+      --green-soft: rgba(31, 209, 149, 0.13);
+      --amber: #e6a84c;
+      --amber-soft: rgba(230, 168, 76, 0.14);
+      --red: #ee6a6a;
+      --cell-off: #1b242b;
+      --font-mono: "JetBrains Mono", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --font-sans: "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--shell);
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 14px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      font-variant-numeric: tabular-nums;
+      caret-color: var(--green);
+    }
+
+    ::selection {
+      background: rgba(31, 209, 149, 0.28);
+      color: var(--text);
+    }
+
+    .wrap {
+      max-width: 1220px;
+      margin: 0 auto;
+      padding: 24px 28px 22px;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+    }
+
+    .frame {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    /* Top bar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand-row {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .brand {
+      color: var(--green);
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      font-size: 15px;
+      white-space: nowrap;
+    }
+
+    .endpoint {
+      color: var(--dim);
+      font-size: 12.5px;
+      white-space: nowrap;
+    }
+
+    .tabs {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .tab {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      border-radius: 7px;
+      padding: 4px 11px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      cursor: pointer;
+      transition: color 140ms ease, border-color 140ms ease, background 140ms ease;
+    }
+
+    .tab:hover {
+      color: var(--text);
+      background: var(--surface);
+      border-color: var(--border);
+    }
+
+    .tab.active {
+      color: var(--green);
+      background: var(--green-soft);
+      border-color: var(--border-active);
+      font-weight: 600;
+    }
+
+    .tab:focus-visible, .btn:focus-visible, .lang-btn:focus-visible {
+      outline: 2px solid var(--green);
+      outline-offset: 2px;
+    }
+
+    .status-right {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 12.5px;
+      white-space: nowrap;
+    }
+
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--text);
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      display: inline-block;
+      flex-shrink: 0;
+    }
+
+    .dot.active {
+      animation: live-pulse 1.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+    }
+
+    .dot.idle { background: var(--dim); }
+    .dot.paused { background: var(--amber); }
+    .dot.err { background: var(--red); }
+
+    @keyframes live-pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.84); }
+    }
+
+    .badge {
+      color: var(--green);
+      font-weight: 700;
+      letter-spacing: 0.03em;
+    }
+    .badge.paused { color: var(--amber); }
+    .badge.err { color: var(--red); }
+
+    .lang-btn {
+      background: var(--surface);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 3px 9px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      cursor: pointer;
+      transition: color 140ms ease, border-color 140ms ease, background 140ms ease;
+    }
+    .lang-btn:hover {
+      color: var(--text);
+      border-color: #3a4a57;
+      background: var(--surface-hover);
+    }
+
+    /* Model state strip */
+    .state-block {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .state-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 12.5px;
+    }
+
+    .state-items {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .state-label {
+      color: var(--green);
+      font-weight: 700;
+    }
+
+    .st { color: var(--dim); }
+    .st.on {
+      color: var(--green);
+      font-weight: 700;
+    }
+
+    .state-meta {
+      color: var(--muted);
+    }
+
+    /* Discrete segmented bar */
+    .seg-bar {
+      display: flex;
+      gap: 3px;
+      height: 14px;
+      width: 100%;
+      align-items: stretch;
+    }
+
+    .seg-cell {
+      flex: 1;
+      border-radius: 2px;
+      background: var(--cell-off);
+      transition: background-color 200ms ease, opacity 200ms ease;
+    }
+
+    .seg-cell.on { background: var(--green); }
+    .seg-cell.on.amber { background: var(--amber); }
+    .seg-cell.on.red { background: var(--red); }
+    .seg-cell.pulse { background: var(--green); opacity: 0.72; }
+
+    /* 4x2 Metric cards grid */
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .card {
+      position: relative;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 15px 15px 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-height: 118px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.025);
+      transition: border-color 160ms ease, background-color 160ms ease;
+    }
+
+    .card:hover {
+      border-color: #34434f;
+      background: var(--surface-hover);
+    }
+
+    .card-title {
+      position: absolute;
+      top: -9px;
+      left: 12px;
+      background: var(--shell);
+      padding: 0 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      letter-spacing: 0.02em;
+    }
+
+    .card-val {
+      font-size: 22px;
+      font-weight: 700;
+      color: var(--text);
+      letter-spacing: -0.025em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .card-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 3px;
+      min-height: 18px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .spark {
+      display: flex;
+      align-items: flex-end;
+      gap: 2px;
+      height: 28px;
+      margin-top: 12px;
+    }
+
+    .spark-bar {
+      flex: 1;
+      min-height: 2px;
+      border-radius: 1.5px 1.5px 0.5px 0.5px;
+      background: var(--green);
+      opacity: 0.9;
+      transition: height 220ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms ease;
+    }
+
+    .spark-bar.zero {
+      background: var(--cell-off);
+      opacity: 1;
+    }
+
+    .spark.amber .spark-bar:not(.zero) { background: var(--amber); }
+    .spark.red .spark-bar:not(.zero) { background: var(--red); }
+
+    /* Bottom split */
+    .bottom {
+      display: grid;
+      grid-template-columns: minmax(280px, 0.92fr) minmax(0, 1.38fr);
+      gap: 24px;
+      align-items: start;
+      padding-top: 2px;
+    }
+
+    .bars-col {
+      display: flex;
+      flex-direction: column;
+      gap: 15px;
+    }
+
+    .bar-group {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .bar-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 10px;
+      font-size: 12.5px;
+    }
+
+    .bar-name {
+      color: var(--text);
+      font-weight: 600;
+    }
+    .bar-name.accent { color: var(--green); }
+    .bar-stat { color: var(--muted); }
+
+    /* Table */
+    .table-col {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      min-width: 0;
+    }
+
+    .table-head-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .table-title {
+      color: var(--green);
+      font-weight: 700;
+      font-size: 12.5px;
+    }
+
+    .table-sub {
+      color: var(--dim);
+      font-size: 12px;
+      font-family: var(--font-sans);
+    }
+
+    .table-wrap { overflow-x: auto; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+
+    th {
+      text-align: right;
+      color: var(--dim);
+      font-weight: 600;
+      padding: 0 7px 7px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+      letter-spacing: 0.02em;
+    }
+
+    th:first-child, th:nth-child(2), th:nth-child(3) { text-align: left; }
+
+    td {
+      text-align: right;
+      padding: 6px 7px;
+      color: var(--text);
+      white-space: nowrap;
+      border-bottom: 1px solid var(--border-soft);
+    }
+
+    td:first-child, td:nth-child(2), td:nth-child(3) { text-align: left; }
+    tr:last-child td { border-bottom: none; }
+
+    .st-done { color: var(--green); font-weight: 600; }
+    .st-live { color: var(--amber); font-weight: 700; }
+    .st-warn { color: var(--red); font-weight: 600; }
+    .st-idle { color: var(--muted); }
+
+    /* Footer */
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      color: var(--dim);
+      font-size: 12px;
+    }
+
+    .keys {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .btn {
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 3px 7px;
+      cursor: pointer;
+      transition: color 140ms ease, border-color 140ms ease, background 140ms ease;
+    }
+    .btn:hover {
+      color: var(--text);
+      background: var(--surface);
+      border-color: var(--border);
+    }
+    .btn[aria-pressed="true"] {
+      color: var(--amber);
+      background: var(--amber-soft);
+      border-color: rgba(230, 168, 76, 0.35);
+    }
+
+    @media (max-width: 960px) {
+      .wrap { justify-content: flex-start; }
+      .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .bottom { grid-template-columns: 1fr; }
+    }
+
+    @media (max-width: 560px) {
+      .wrap { padding: 14px; }
+      .grid { grid-template-columns: 1fr; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <section class="frame" id="main-frame" aria-label="LLM 实时监控面板">
+      <header class="topbar">
+        <div class="brand-row">
+          <span class="brand" id="hdr-brand">LLM PULSE</span>
+          <span class="endpoint" id="hdr-endpoint">连接中...</span>
+          <nav class="tabs" id="engine-tabs" aria-label="切换监控模型"></nav>
+        </div>
+        <div class="status-right">
+          <span class="live-pill">
+            <span class="dot idle" id="status-dot"></span>
+            <span id="status-text">连接中</span>
+          </span>
+          <span class="badge" id="live-badge">[实时]</span>
+          <button class="lang-btn" id="btn-lang" type="button" title="切换中英文 (L)">中 / EN</button>
+        </div>
+      </header>
+
+      <section class="state-block" aria-label="模型状态">
+        <div class="state-head">
+          <div class="state-items">
+            <span class="state-label" id="lbl-model-state">模型状态</span>
+            <span class="st" data-st="Idle">空闲</span>
+            <span class="st" data-st="Reading">读取中</span>
+            <span class="st" data-st="Generating">生成中</span>
+            <span class="st" data-st="Queued">排队中</span>
+          </div>
+          <div class="state-meta" id="state-meta">运行 0 · 排队 0</div>
+        </div>
+        <div class="seg-bar" id="state-bar" data-segs="52" role="progressbar" aria-label="KV 活跃负载" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
+      </section>
+
+      <section class="grid" aria-label="实时核心指标">
+        <article class="card">
+          <span class="card-title" id="t-speed">生成速度</span>
+          <div>
+            <div class="card-val" id="v-speed">0.0 tok/s</div>
+            <div class="card-sub" id="s-speed">预填充 0.0 · 总计 0.0</div>
+          </div>
+          <div class="spark" id="sp-speed"></div>
+        </article>
+
+        <article class="card">
+          <span class="card-title" id="t-gpu">GPU 负载</span>
+          <div>
+            <div class="card-val" id="v-gpu">0 %</div>
+            <div class="card-sub" id="s-gpu">NVIDIA GB10</div>
+          </div>
+          <div class="spark" id="sp-gpu"></div>
+        </article>
+
+        <article class="card">
+          <span class="card-title" id="t-mem">统一内存</span>
+          <div>
+            <div class="card-val" id="v-mem">-- / -- GiB</div>
+            <div class="card-sub" id="s-mem">显存分配 --</div>
+          </div>
+          <div class="spark" id="sp-mem"></div>
+        </article>
+
+        <article class="card">
+          <span class="card-title" id="t-temp">GPU 温度</span>
+          <div>
+            <div class="card-val" id="v-temp">-- °C</div>
+            <div class="card-sub" id="s-temp">核心频率 -- MHz</div>
+          </div>
+          <div class="spark amber" id="sp-temp"></div>
+        </article>
+
+        <article class="card">
+          <span class="card-title" id="t-power">实时功耗</span>
+          <div>
+            <div class="card-val" id="v-power">-- W</div>
+            <div class="card-sub" id="s-power">GB10 统一架构</div>
+          </div>
+          <div class="spark" id="sp-power"></div>
+        </article>
+
+        <article class="card">
+          <span class="card-title" id="t-cache">缓存与投机</span>
+          <div>
+            <div class="card-val" id="v-cache">--</div>
+            <div class="card-sub" id="s-cache">累计前缀缓存统计</div>
+          </div>
+          <div class="spark" id="sp-kv"></div>
+        </article>
+
+        <article class="card">
+          <span class="card-title" id="t-cpu">CPU 负载</span>
+          <div>
+            <div class="card-val" id="v-cpu">0 %</div>
+            <div class="card-sub" id="s-cpu">20 核心</div>
+          </div>
+          <div class="spark" id="sp-cpu"></div>
+        </article>
+
+        <article class="card">
+          <span class="card-title" id="t-disk">磁盘读写</span>
+          <div>
+            <div class="card-val" id="v-disk">0.0 MiB/s</div>
+            <div class="card-sub" id="s-disk">写入 0.0 MiB/s</div>
+          </div>
+          <div class="spark" id="sp-disk"></div>
+        </article>
+      </section>
+
+      <section class="bottom">
+        <div class="bars-col">
+          <div class="bar-group">
+            <div class="bar-head">
+              <span class="bar-name accent" id="bn-kv">KV 缓存</span>
+              <span class="bar-stat" id="b-kv-text">0.0 %</span>
+            </div>
+            <div class="seg-bar" id="b-kv" data-segs="30"></div>
+          </div>
+
+          <div class="bar-group">
+            <div class="bar-head">
+              <span class="bar-name" id="bn-ai">GPU 计算占用</span>
+              <span class="bar-stat" id="b-ai-text">--</span>
+            </div>
+            <div class="seg-bar" id="b-ai" data-segs="30"></div>
+          </div>
+
+          <div class="bar-group">
+            <div class="bar-head">
+              <span class="bar-name" id="bn-ram">系统统一内存</span>
+              <span class="bar-stat" id="b-ram-text">--</span>
+            </div>
+            <div class="seg-bar" id="b-ram" data-segs="30"></div>
+          </div>
+        </div>
+
+        <div class="table-col">
+          <div class="table-head-row">
+            <span class="table-title" id="tbl-title">在线引擎</span>
+            <span class="table-sub" id="tbl-sub">发请求后自动切换为最近推理记录</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead id="tbl-head"></thead>
+              <tbody id="tbl-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <footer class="footer">
+        <div class="keys">
+          <button class="btn" id="btn-pause" type="button" aria-pressed="false">Space 暂停</button>
+          <button class="btn" id="btn-refresh" type="button">r 立即刷新</button>
+          <span id="hint-keys">L 切换语言 · 1–3 切换模型</span>
+        </div>
+        <span id="footer-right">只读监控 · 1秒刷新 · 终端命令: llm-pulse tui</span>
+      </footer>
+    </section>
+  </main>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

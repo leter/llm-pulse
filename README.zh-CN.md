@@ -1,0 +1,92 @@
+# LLM Pulse
+
+**零配置、极简直观的本机 LLM 与 Linux GPU 实时监控（Web + 终端 TUI 双形态）**
+
+[English](README.md) · 简体中文
+
+![LLM Pulse 界面预览](docs/screenshot-zh.png)
+
+## 核心特点
+
+- **零配置全自动发现**：通过 `/proc/net/tcp{,6}` 扫描本机监听端口（无需 root、无需挂载 `docker.sock`），宿主机进程与 Docker 映射容器均自动发现、停服自动下线。
+- **多推理后端统一支持**：自动识别 **vLLM**、**SGLang**、**llama.cpp**、**Strata** 与 **Ollama**。
+- **极简单屏暗黑风格**：告别杂乱图表与多级菜单，一屏直看生成/预填充 `tok/s`、KV 缓存、前缀缓存命中、投机解码、GPU 负载/温度/功耗、统一内存或独立显存、CPU、磁盘 I/O 及最近推理记录。
+- **内置中英文一键切换**：网页右上角点 `中 / EN` 或按 `L` 即刻切换，终端 TUI 同样按 `L` 实时切换。
+- **原生兼容统一内存与独显**：已在 **NVIDIA DGX Spark（GB10 / ARM64 统一内存）** 与常规独立 NVIDIA 显卡上适配。
+- **极致轻量与安全**：后台常驻仅 ~30 MiB 内存；内置离线自托管 `JetBrains Mono` 字体；默认仅监听 `127.0.0.1`，支持按内网网段白名单放行。
+
+---
+
+## 快速安装
+
+### 方式一：`pipx` / `pip` 安装（推荐）
+
+```bash
+pipx install git+https://github.com/leter/llm-pulse.git
+# 或
+pip install git+https://github.com/leter/llm-pulse.git
+```
+
+启动网页监控（默认 `http://127.0.0.1:3001/`）：
+
+```bash
+llm-pulse serve
+```
+
+打开终端 TUI：
+
+```bash
+llm-pulse tui            # 默认中文，运行中按 L 切英文
+llm-pulse tui --lang en
+```
+
+### 方式二：Linux 一键安装脚本（自动配置 `systemd --user` 开机自启）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/leter/llm-pulse/main/install.sh | bash
+```
+
+一键卸载：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/leter/llm-pulse/main/install.sh | bash -s -- --uninstall
+```
+
+### 方式三：Docker
+
+```bash
+docker build -t llm-pulse .
+docker run -d --name llm-pulse \
+  --network=host --gpus all \
+  -e LLM_PULSE_BIND=0.0.0.0 \
+  -e LLM_PULSE_PORT=3001 \
+  -e LLM_PULSE_ALLOWED_CIDRS=127.0.0.0/8,::1/128,192.168.1.0/24 \
+  llm-pulse
+```
+
+---
+
+## 常用配置
+
+支持命令行参数（`llm-pulse serve --help`）或环境变量：
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `LLM_PULSE_BIND` | `127.0.0.1` | 监听地址（局域网访问设为 `0.0.0.0`） |
+| `LLM_PULSE_PORT` | `3001` | 监听端口 |
+| `LLM_PULSE_ALLOWED_CIDRS` | `127.0.0.0/8,::1/128` | 允许访问的来源网段（例如追加 `192.168.1.0/24`） |
+| `LLM_PULSE_EXTRA_URLS` | *(空)* | 额外监控远端或高位端口实例（逗号分隔） |
+| `LLM_PULSE_POLL_INTERVAL` | `1.0` | 指标采集间隔（秒） |
+| `LLM_PULSE_DISCOVERY_INTERVAL` | `5.0` | 本机端口自动发现间隔（秒） |
+
+## 快捷键（网页 & 终端通用）
+
+- `1–9`：切换监控模型
+- `Space`：暂停 / 继续刷新
+- `r`：立即刷新
+- `L`：切换中 / 英文
+- `q`：退出终端 TUI
+
+## 开源协议
+
+[MIT](LICENSE)
