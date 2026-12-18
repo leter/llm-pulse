@@ -398,6 +398,9 @@
       text-overflow: ellipsis;
     }
 
+    .card-val.amber { color: var(--amber); }
+    .card-val.red { color: var(--red); }
+
     .card-sub {
       font-size: 12px;
       color: var(--muted);
@@ -434,6 +437,19 @@
     .spark.bounded .spark-slot {
       border: 1px solid #2c3b47;
       background: transparent;
+      transition: border-color 120ms ease;
+    }
+
+    .spark-slot:hover {
+      cursor: crosshair;
+    }
+
+    .spark.bounded .spark-slot:hover {
+      border-color: var(--muted);
+    }
+
+    .spark-slot:hover .spark-fill {
+      filter: brightness(1.22);
     }
 
     .spark-fill {
@@ -774,6 +790,7 @@
 
     @media (max-width: 640px) {
       .wrap { padding: 14px; }
+      .state-items { gap: 10px; font-size: 12px; }
       .hero-grid { grid-template-columns: 1fr; }
       .sub-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .hero-val { font-size: 30px; }
@@ -871,7 +888,7 @@
             <div class="card-val" id="v-temp">-- °C</div>
             <div class="card-sub" id="s-temp">核心频率 -- MHz</div>
           </div>
-          <div class="spark bounded amber" id="sp-temp"></div>
+          <div class="spark bounded amber" id="sp-temp" data-points="16"></div>
         </article>
 
         <article class="card">
@@ -880,25 +897,26 @@
             <div class="card-val" id="v-power">-- W</div>
             <div class="card-sub" id="s-power">统一内存架构</div>
           </div>
-          <div class="spark bounded" id="sp-power"></div>
+          <div class="spark bounded" id="sp-power" data-points="16"></div>
         </article>
 
         <article class="card">
           <span class="card-title" id="t-cache">缓存与投机</span>
+          <span class="card-meta-tag" id="m-cache">KV 0%</span>
           <div>
             <div class="card-val" id="v-cache">--</div>
             <div class="card-sub" id="s-cache">累计前缀缓存统计</div>
           </div>
-          <div class="spark bounded" id="sp-kv"></div>
+          <div class="spark bounded" id="sp-kv" data-points="16"></div>
         </article>
 
         <article class="card">
           <span class="card-title" id="t-cpu">CPU 负载</span>
           <div>
-            <div class="card-val" id="v-cpu">0 %</div>
+            <div class="card-val" id="v-cpu">0%</div>
             <div class="card-sub" id="s-cpu">20 核心</div>
           </div>
-          <div class="spark bounded" id="sp-cpu"></div>
+          <div class="spark bounded" id="sp-cpu" data-points="16"></div>
         </article>
 
         <article class="card">
@@ -907,7 +925,7 @@
             <div class="card-val" id="v-disk">0.0 MiB/s</div>
             <div class="card-sub" id="s-disk">写入 0.0 MiB/s</div>
           </div>
-          <div class="spark" id="sp-disk"></div>
+          <div class="spark" id="sp-disk" data-points="16"></div>
         </article>
       </section>
 

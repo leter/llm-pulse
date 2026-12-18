@@ -35,6 +35,7 @@
         Reading: '读取中',
         Generating: '生成中',
         Queued: '排队中',
+        Loaded: '已加载',
         Offline: '已离线',
       },
       statusGen: (tps) => `生成中 · ${tps} tok/s`,
@@ -77,9 +78,12 @@
       barAiMeta: (used, total) => `${used} / ${total} GiB（共享内存）`,
       barVramMeta: (used, total) => `${used} / ${total} GiB`,
       barRamMeta: (used, total) => `${used} / ${total} GiB`,
-      speedMeta: (peak) => (peak > 0 ? `峰值 ${peak} · 近 28s` : '近 28s'),
-      pctMeta: '0–100% · 28s',
+      speedMeta: (peak, span) => (peak > 0 ? `峰值 ${peak} · 近 ${span}s` : `近 ${span}s`),
+      pctMeta: (span) => `0–100% · ${span}s`,
       tipAgo: (s, val, unit) => (s === 0 ? `此刻 · ${val}${unit}` : `${s}秒前 · ${val}${unit}`),
+      customInvalid: '开始日期不能晚于结束日期',
+      customError: '查询失败，请稍后重试',
+      customLoading: '查询中…',
       tblBurstsTitle: '最近推理记录',
       tblBurstsSub: (n) => `采样估算吞吐 · ${n} 个引擎在线`,
       tblBurstsCols: ['时间', '模型', '状态', '输入', '缓存复用', '输出', '速度', '耗时'],
@@ -139,6 +143,7 @@
         Reading: 'Prefill',
         Generating: 'Generating',
         Queued: 'Queued',
+        Loaded: 'Loaded',
         Offline: 'Offline',
       },
       statusGen: (tps) => `Generating · ${tps} tok/s`,
@@ -181,9 +186,12 @@
       barAiMeta: (used, total) => `${used} / ${total} GiB (shared)`,
       barVramMeta: (used, total) => `${used} / ${total} GiB`,
       barRamMeta: (used, total) => `${used} / ${total} GiB`,
-      speedMeta: (peak) => (peak > 0 ? `peak ${peak} · 28s` : 'last 28s'),
-      pctMeta: '0–100% · 28s',
+      speedMeta: (peak, span) => (peak > 0 ? `peak ${peak} · ${span}s` : `last ${span}s`),
+      pctMeta: (span) => `0–100% · ${span}s`,
       tipAgo: (s, val, unit) => (s === 0 ? `now · ${val}${unit}` : `${s}s ago · ${val}${unit}`),
+      customInvalid: 'Start date must be on or before end date',
+      customError: 'Failed to load custom range',
+      customLoading: 'Loading…',
       tblBurstsTitle: 'Recent Bursts',
       tblBurstsSub: (n) => `sampled estimate · ${n} engines online`,
       tblBurstsCols: ['TIME', 'MODEL', 'STATUS', 'PROMPT', 'REUSED', 'OUTPUT', 'TOK/S', 'DUR'],
@@ -241,7 +249,11 @@
   let selectedPeriod = 'today';
   let tableMode = 'live'; // 'live' | 'models'
   let customUsageData = null;
+  let customRangeKey = '';
+  let customState = 'idle'; // 'idle' | 'loading' | 'ok' | 'invalid' | 'error'
+  let customLastFetchMs = 0;
   let customFetchSeq = 0;
+  let lastPollIntervalS = 1;
   let paused = false;
   let lastData = null;
   let inFlight = false;
@@ -396,7 +408,9 @@
   function renderSpark(el, values, fixedMax, unit = '') {
     if (!el) return;
     const d = t();
-    const arr = Array.isArray(values) && values.length ? values : Array(28).fill(0);
+    const limit = Number(el.dataset.points) || 28;
+    const raw = Array.isArray(values) && values.length ? values : Array(limit).fill(0);
+    const arr = raw.length > limit ? raw.slice(-limit) : raw;
     const maxVal = fixedMax || Math.max(1, ...arr);
     const isBounded = el.classList.contains('bounded');
     if (el.childElementCount !== arr.length) {
@@ -417,7 +431,8 @@
       const v = Number(arr[i]) || 0;
       const slot = slots[i];
       const fill = slot.firstElementChild;
-      const ago = n - 1 - i;
+      const rawAgo = (n - 1 - i) * lastPollIntervalS;
+      const ago = Number.isInteger(rawAgo) ? rawAgo : Number(rawAgo.toFixed(1));
       const disp = unit === '%' || unit === ' °C' ? Math.round(v) : v.toFixed(1);
       slot.title = d.tipAgo(ago, disp, unit);
       // Subtle left-to-right recency fade (older slightly dimmer, latest full brightness)
@@ -498,11 +513,22 @@
   }
 
   function activeUsageView(data) {
-    if (selectedPeriod === 'custom' && customUsageData) {
+    const d = t();
+    if (selectedPeriod === 'custom') {
+      if (customState === 'invalid') {
+        return { totals: null, byModel: [], rangeLabel: d.customInvalid, emptyMsg: d.customInvalid };
+      }
+      if (customState === 'error') {
+        return { totals: null, byModel: [], rangeLabel: d.customError, emptyMsg: d.customError };
+      }
+      if (!customUsageData) {
+        return { totals: null, byModel: [], rangeLabel: d.customLoading, emptyMsg: d.customLoading };
+      }
       return {
         totals: customUsageData.totals || { prompt: 0, cached: 0, output: 0, total: 0 },
         byModel: Array.isArray(customUsageData.by_model) ? customUsageData.by_model : [],
         rangeLabel: `${customUsageData.start_day || '...'} ~ ${customUsageData.end_day || '...'}`,
+        emptyMsg: d.tblUsageEmpty,
       };
     }
     const usage = (data && data.usage) || {};
@@ -511,11 +537,12 @@
     const p = periods[selectedPeriod] || { prompt: 0, cached: 0, output: 0, total: 0 };
     const rangeLabel = p.start_day && p.end_day
       ? (p.start_day === p.end_day ? p.start_day : `${p.start_day} ~ ${p.end_day}`)
-      : (t().periods[selectedPeriod] || selectedPeriod);
+      : (d.periods[selectedPeriod] || selectedPeriod);
     return {
       totals: p,
       byModel: Array.isArray(byModelMap[selectedPeriod]) ? byModelMap[selectedPeriod] : [],
       rangeLabel,
+      emptyMsg: d.tblUsageEmpty,
     };
   }
 
@@ -529,7 +556,15 @@
     if (cr) cr.classList.toggle('open', selectedPeriod === 'custom');
 
     const view = activeUsageView(data);
-    const tot = view.totals || {};
+    const tot = view.totals;
+    if (!tot) {
+      const fallback = customState === 'loading' ? '…' : '--';
+      setText('uv-total', fallback);
+      setText('uv-out', fallback);
+      setText('uv-in', fallback);
+      setText('uv-cached', fallback);
+      return;
+    }
     setText('uv-total', fmtNum(tot.total || 0));
     setText('uv-out', fmtNum(tot.output || 0));
     setText('uv-in', fmtNum(tot.prompt || 0));
@@ -556,8 +591,8 @@
         const tr = document.createElement('tr');
         const td = document.createElement('td');
         td.colSpan = 5;
-        td.className = 'st-idle';
-        td.textContent = d.tblUsageEmpty;
+        td.className = customState === 'invalid' || customState === 'error' ? 'st-warn' : 'st-idle';
+        td.textContent = view.emptyMsg || d.tblUsageEmpty;
         tr.appendChild(td);
         frag.appendChild(tr);
       } else {
@@ -606,7 +641,7 @@
         const port = String(e.url || '').split(':').pop() || '';
         const stCls =
           e.state === 'Generating' || e.state === 'Reading' ? 'st-live' :
-          e.state === 'Idle' ? 'st-done' : 'st-idle';
+          (e.state === 'Idle' || e.state === 'Loaded') ? 'st-done' : 'st-idle';
         const stLabel = d.states[e.state] || String(e.state || '--');
         appendCell(tr, String(e.model_name || '--'));
         appendCell(tr, port ? `:${port}` : '--');
@@ -624,6 +659,8 @@
   function render(data) {
     const d = t();
     lastData = data;
+    const rawPoll = Number(data && data.poll_interval_s);
+    if (Number.isFinite(rawPoll) && rawPoll > 0) lastPollIntervalS = rawPoll;
     const engines = Array.isArray(data.engines) ? data.engines : [];
     renderTabs(engines);
 
@@ -662,6 +699,9 @@
       } else if (state === 'Queued') {
         dot.className = 'dot paused';
         setText('status-text', d.statusQueued(eng.waiting));
+      } else if (state === 'Loaded') {
+        dot.className = 'dot active';
+        setText('status-text', d.states.Loaded);
       } else {
         dot.className = 'dot idle';
         setText('status-text', eng ? d.states.Idle : d.states.Offline);
@@ -710,9 +750,10 @@
       if (speedEl) speedEl.className = tpsVal > 0 ? 'hero-val accent' : 'hero-val';
     }
     const speedPeak = eh.gen_tps && eh.gen_tps.length ? Math.max(0, ...eh.gen_tps.map(Number)) : 0;
-    setText('m-speed', d.speedMeta(speedPeak > 0 ? speedPeak.toFixed(1) : 0));
-    setText('m-gpu', d.pctMeta);
-    setText('m-mem', d.pctMeta);
+    const spanS = Math.max(1, Math.round(28 * lastPollIntervalS));
+    setText('m-speed', d.speedMeta(speedPeak > 0 ? speedPeak.toFixed(1) : 0, spanS));
+    setText('m-gpu', d.pctMeta(spanS));
+    setText('m-mem', d.pctMeta(spanS));
     renderSpark(document.getElementById('sp-speed'), eh.gen_tps, 0, ' tok/s');
 
     const gpuUtil = Math.round(gpu.util_pct || 0);
@@ -756,7 +797,11 @@
     // Tier 2: Secondary Metrics
     const temp = gpu.temp_c;
     const spTemp = document.getElementById('sp-temp');
+    const vTempEl = document.getElementById('v-temp');
     if (spTemp) spTemp.className = 'spark bounded ' + (temp != null && temp >= 80 ? 'red' : 'amber');
+    if (vTempEl) {
+      vTempEl.className = 'card-val' + (temp != null && temp >= 80 ? ' red' : (temp != null && temp >= 75 ? ' amber' : ''));
+    }
     setText('v-temp', temp != null ? `${Math.round(temp)} °C` : d.na);
     setText('s-temp', gpu.clock_sm_mhz ? d.tempSub(gpu.clock_sm_mhz) : (gpu.name || d.na));
     renderSpark(spTemp, h.gpu_temp, 95, ' °C');
@@ -775,6 +820,7 @@
         ? d.cacheHitVal(Number(eng.prefix_hit_pct).toFixed(1))
         : d.cacheKvVal(Number(eng.kv_pct).toFixed(1));
       setText('v-cache', hitText);
+      setText('m-cache', `KV ${Number(eng.kv_pct || 0).toFixed(0)}%`);
       setText(
         's-cache',
         eng.spec_active
@@ -783,12 +829,13 @@
       );
     } else {
       setText('v-cache', '--');
+      setText('m-cache', 'KV --');
       setText('s-cache', d.cacheNone);
     }
     renderSpark(document.getElementById('sp-kv'), eh.kv_pct, 100, '%');
 
     const cpu = data.cpu || {};
-    setText('v-cpu', `${Math.round(cpu.pct || 0)} %`);
+    setText('v-cpu', `${Math.round(cpu.pct || 0)}%`);
     setText('s-cpu', d.cpuSub(cpu.cores || 20, data.host || 'linux'));
     renderSpark(document.getElementById('sp-cpu'), h.cpu_pct, 100, '%');
 
@@ -847,6 +894,7 @@
       const data = await res.json();
       if (seq === pollSeq && (!paused || force)) {
         render(data);
+        maybeRefreshCustomUsage(data);
       }
     } catch (_err) {
       if (seq === pollSeq && (!paused || force)) {
@@ -873,6 +921,7 @@
 
   function togglePause() {
     paused = !paused;
+    if (paused) ++pollSeq;
     updatePauseButton();
     if (lastData) render(lastData);
     if (!paused) poll(true);
@@ -882,6 +931,7 @@
     paused = false;
     updatePauseButton();
     poll(true);
+    if (selectedPeriod === 'custom') fetchCustomUsage(false);
   }
 
   function toggleLang() {
@@ -895,25 +945,55 @@
     if (lastData) render(lastData);
   }
 
-  async function fetchCustomUsage() {
+  function maybeRefreshCustomUsage(data) {
+    if (selectedPeriod !== 'custom' || customState === 'invalid') return;
+    const to = document.getElementById('date-to');
+    const todayStr = (data && data.usage && data.usage.today_day) || '';
+    if (!to || !to.value || !todayStr) return;
+    if (to.value >= todayStr && Date.now() - customLastFetchMs >= 5000) {
+      fetchCustomUsage(true);
+    }
+  }
+
+  async function fetchCustomUsage(silent = false) {
     const f = document.getElementById('date-from');
     const to = document.getElementById('date-to');
     if (!f || !to || !f.value || !to.value) return;
-    if (f.value > to.value) return;
+    const key = `${f.value}..${to.value}`;
     const seq = ++customFetchSeq;
+    if (f.value > to.value) {
+      customUsageData = null;
+      customRangeKey = key;
+      customState = 'invalid';
+      if (lastData) render(lastData);
+      return;
+    }
+    if (!silent || key !== customRangeKey) {
+      customUsageData = null;
+      customRangeKey = key;
+      customState = 'loading';
+      if (lastData) render(lastData);
+    }
     try {
       const res = await fetch(
         `/api/usage?from=${encodeURIComponent(f.value)}&to=${encodeURIComponent(to.value)}`,
         { cache: 'no-store' }
       );
-      if (!res.ok) return;
+      if (!res.ok) throw new Error('HTTP ' + res.status);
       const json = await res.json();
       if (seq === customFetchSeq) {
         customUsageData = json;
+        customRangeKey = key;
+        customState = 'ok';
+        customLastFetchMs = Date.now();
         if (lastData) render(lastData);
       }
     } catch (_e) {
-      // keep previous display
+      if (seq === customFetchSeq) {
+        customUsageData = null;
+        customState = 'error';
+        if (lastData) render(lastData);
+      }
     }
   }
 
@@ -925,7 +1005,9 @@
       const todayStr = (lastData && lastData.usage && lastData.usage.today_day) || new Date().toISOString().slice(0, 10);
       if (f && !f.value) f.value = todayStr;
       if (to && !to.value) to.value = todayStr;
-      fetchCustomUsage();
+      fetchCustomUsage(false);
+    } else {
+      ++customFetchSeq;
     }
     if (lastData) render(lastData);
   }
@@ -945,16 +1027,19 @@
   });
   const dateFrom = document.getElementById('date-from');
   const dateTo = document.getElementById('date-to');
-  if (dateFrom) dateFrom.addEventListener('change', fetchCustomUsage);
-  if (dateTo) dateTo.addEventListener('change', fetchCustomUsage);
+  if (dateFrom) dateFrom.addEventListener('change', () => fetchCustomUsage(false));
+  if (dateTo) dateTo.addEventListener('change', () => fetchCustomUsage(false));
   const tblLiveBtn = document.getElementById('tbl-tab-live');
   const tblModelsBtn = document.getElementById('tbl-tab-models');
   if (tblLiveBtn) tblLiveBtn.addEventListener('click', () => { tableMode = 'live'; if (lastData) render(lastData); });
   if (tblModelsBtn) tblModelsBtn.addEventListener('click', () => { tableMode = 'models'; if (lastData) render(lastData); });
 
   document.addEventListener('keydown', (e) => {
-    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const tag = e.target && e.target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
     if (e.code === 'Space') {
+      if (tag === 'BUTTON' || tag === 'A') return;
       e.preventDefault();
       togglePause();
     } else if (e.key === 'r' || e.key === 'R') {

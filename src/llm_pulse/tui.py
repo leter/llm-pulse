@@ -81,7 +81,7 @@ COPY = {
         "badge_offline": "[离线]",
         "badge_stale": "[陈旧]",
         "model_state": "模型状态  ",
-        "states": {"Idle": "空闲", "Reading": "读取中", "Generating": "生成中", "Queued": "排队中", "Offline": "离线"},
+        "states": {"Idle": "空闲", "Reading": "读取中", "Generating": "生成中", "Queued": "排队中", "Loaded": "已加载", "Offline": "离线"},
         "burst_st": {"Live": "进行中", "Done": "完成", "Lost": "中断", "Reset": "重置"},
         "run_meta": "运行 {r} · 排队 {q} · 输出 {o}",
         "cards": {
@@ -123,6 +123,7 @@ COPY = {
         "periods": {"today": "今日", "yesterday": "昨日", "7d": "7天", "30d": "30天", "all": "全部"},
         "usage_stats": "总计 {tot} · 输出 {out} · 输入 {inp} · 缓存 {ch}",
         "footer_keys": "1-3 切模型   T 切周期   M 切明细   Space 暂停   L 切语言   q 退出",
+        "footer_keys_compact": "1-3 模型  T 周期  M 明细  Space 暂停  L 语言  q 退出",
         "footer_src": "数据源: {src} · {url}",
         "na": "不可用",
         "retry_hint": "r 重试   q 退出",
@@ -140,7 +141,7 @@ COPY = {
         "badge_offline": "[OFFLINE]",
         "badge_stale": "[STALE]",
         "model_state": "Model state  ",
-        "states": {"Idle": "Idle", "Reading": "Prefill", "Generating": "Generating", "Queued": "Queued", "Offline": "Offline"},
+        "states": {"Idle": "Idle", "Reading": "Prefill", "Generating": "Generating", "Queued": "Queued", "Loaded": "Loaded", "Offline": "Offline"},
         "burst_st": {"Live": "Live", "Done": "Done", "Lost": "Lost", "Reset": "Reset"},
         "run_meta": "Run {r} · Q {q} · Out {o}",
         "cards": {
@@ -182,6 +183,7 @@ COPY = {
         "periods": {"today": "Today", "yesterday": "Yest", "7d": "7D", "30d": "30D", "all": "All"},
         "usage_stats": "Total {tot} · Out {out} · In {inp} · Cache {ch}",
         "footer_keys": "1-3 model   T period   M breakdown   Space pause   L lang   q quit",
+        "footer_keys_compact": "1-3 model  T period  M view  Space pause  L lang  q quit",
         "footer_src": "src: {src} · {url}",
         "na": "N/A",
         "retry_hint": "r retry   q quit",
@@ -303,7 +305,7 @@ def hero_card(
         )
         height = 7
     else:
-        val_line = Text()
+        val_line = Text(no_wrap=True, overflow="ellipsis")
         val_line.append(big_num, style=f"bold {num_color}")
         if unit:
             val_line.append(f" {unit}", style=MUTED)
@@ -380,6 +382,7 @@ def build_view(
     c = COPY.get(lang, COPY["zh"])
     use_big = term_w >= 96 and term_h >= 27
     spacious = term_h >= 31
+    compact_h = term_h <= 25
 
     if data is None:
         return Group(
@@ -429,6 +432,8 @@ def build_view(
             right_h.append(f"● {st_label} · {eng.get('prefill_tps', 0.0):.1f} tok/s   ", style=GREEN)
         elif state == "Queued":
             right_h.append(f"● {st_label} ({eng['waiting']})   ", style=AMBER)
+        elif state == "Loaded":
+            right_h.append(f"● {st_label}   ", style=GREEN)
         else:
             right_h.append(f"● {st_label}   ", style=MUTED)
         right_h.append(c["badge_live"], style=f"bold {GREEN}")
@@ -436,7 +441,7 @@ def build_view(
     hdr.add_row(left_h, right_h)
 
     # Header line 2: model tabs
-    tabs = Text()
+    tabs = Text(no_wrap=True, overflow="ellipsis")
     for idx, e in enumerate(engines, 1):
         label = f"{idx} {clean(e.get('model_name'), 26)}"
         if eng and e["id"] == eng["id"]:
@@ -447,10 +452,10 @@ def build_view(
 
     # Model state strip + full-width wavy Braille activity bar
     st_row = Table.grid(expand=True)
-    st_row.add_column(justify="left", ratio=2)
-    st_row.add_column(justify="right", ratio=1)
+    st_row.add_column(justify="left", ratio=1, no_wrap=True, overflow="ellipsis")
+    st_row.add_column(justify="right", no_wrap=True)
 
-    st_left = Text()
+    st_left = Text(no_wrap=True, overflow="ellipsis")
     st_left.append(c["model_state"], style=f"bold {GREEN}")
     for key in ("Idle", "Reading", "Generating", "Queued"):
         lbl = c["states"][key]
@@ -458,6 +463,8 @@ def build_view(
             st_left.append(f"[{lbl}]  ", style=f"bold {GREEN}")
         else:
             st_left.append(f"{lbl}  ", style=DIM)
+    if state == "Loaded":
+        st_left.append(f"[{c['states']['Loaded']}]  ", style=f"bold {GREEN}")
 
     st_right = Text(
         c["run_meta"].format(r=eng["running"], q=eng["waiting"], o=fmt_num(eng["gen_total"]))
@@ -649,8 +656,8 @@ def build_view(
 
     def _bar_header(label: str, pct_str: str, meta_str: str, label_style: str, pct_style: str) -> Table:
         row = Table.grid(expand=True)
-        row.add_column(justify="left")
-        row.add_column(justify="right")
+        row.add_column(justify="left", ratio=1, no_wrap=True, overflow="ellipsis")
+        row.add_column(justify="right", no_wrap=True)
         row.add_row(
             Text.assemble((label, label_style), ("  ", TEXT), (pct_str, pct_style)),
             Text(meta_str, style=MUTED, no_wrap=True),
@@ -730,7 +737,7 @@ def build_view(
     usage_row.add_row(u_left, u_right)
 
     recent = data.get("recent_bursts") or []
-    max_rows = 6 if spacious else 4
+    max_rows = 6 if spacious else (3 if compact_h else 4)
     if table_mode == "models":
         utbl = Table(box=None, padding=(0, 1), expand=True, show_edge=False)
         justs = ("left", "right", "right", "right", "right")
@@ -799,16 +806,22 @@ def build_view(
     bottom.add_column(ratio=15)
     bottom.add_row(left_bars, right_panel)
 
-    footer = Text()
-    footer.append(c["footer_keys"], style=MUTED)
-    footer.append("   |   ", style=DIM)
-    footer.append(c["footer_src"].format(src=source_label, url=derive_web_root(api_url)), style=DIM)
+    footer = Text(no_wrap=True, overflow="ellipsis")
+    if term_w < 100:
+        footer.append(c["footer_keys_compact"], style=MUTED)
+    else:
+        footer.append(c["footer_keys"], style=MUTED)
+        footer.append("   |   ", style=DIM)
+        footer.append(c["footer_src"].format(src=source_label, url=derive_web_root(api_url)), style=DIM)
 
     # Deliberate vertical rhythm: breathing space after header rule, state bar, and card tiers
     parts: list[Any] = [hdr, tabs, Rule(style=BORDER)]
     if spacious:
         parts.append(Text(""))
-    parts.extend([st_row, state_bar, Text(""), hero_grid, sub_grid, usage_row])
+    parts.extend([st_row, state_bar])
+    if not compact_h:
+        parts.append(Text(""))
+    parts.extend([hero_grid, sub_grid, usage_row])
     if spacious:
         parts.append(Text(""))
     parts.extend([bottom, Rule(style=BORDER), footer])
@@ -827,7 +840,7 @@ class SourceClient:
         if self._fallback is None:
             from llm_pulse import server as mon_server  # noqa: PLC0415
 
-            self._fallback = mon_server.TelemetryCollector()
+            self._fallback = mon_server.TelemetryCollector(usage_db_path=Path(":memory:"))
         return self._fallback
 
     def close(self) -> None:

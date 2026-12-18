@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import time
+from pathlib import Path
 from rich.console import Console
 
 from llm_pulse import server, tui
@@ -64,8 +66,8 @@ def test_parse_sglang_and_llamacpp() -> None:
     assert abs(lc["kv_ratio"] - 0.35) < 1e-6
 
 
-def test_burst_rate_consistency_and_tui_markup_safety(monkeypatch) -> None:
-    col = server.TelemetryCollector()
+def test_burst_rate_consistency_and_tui_markup_safety(monkeypatch, tmp_path) -> None:
+    col = server.TelemetryCollector(usage_db_path=tmp_path / "usage.db")
     samples = [
         {
             "backend": "vllm",
@@ -160,3 +162,249 @@ def test_usage_store_persistence_and_periods(tmp_path) -> None:
     assert custom["totals"]["total"] == 3700
     assert len(custom["by_model"]) == 1 and custom["by_model"][0]["model"] == "qwen4"
     store2.close()
+
+
+def test_usage_store_flush_rollback_no_double_count(tmp_path) -> None:
+    from datetime import datetime
+
+    db = tmp_path / "retry.db"
+    store = server.UsageStore(db)
+    now = datetime.now().replace(minute=0, second=0, microsecond=0).timestamp()
+
+    # Record two distinct rows; inject a SQLite trigger that aborts on the second row
+    store.record(wall_ts=now, model="model-a", backend="vllm", prompt=10, compute_prompt=10, cached=0, output=10)
+    store.record(wall_ts=now, model="model-b", backend="vllm", prompt=10, compute_prompt=10, cached=0, output=10)
+    assert store._conn is not None
+    store._conn.execute(
+        "CREATE TRIGGER fail_model_b BEFORE INSERT ON hourly_usage "
+        "WHEN NEW.model = 'model-b' BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;"
+    )
+    store._conn.commit()
+
+    # First flush fails mid-batch; must roll back model-a instead of leaving it uncommitted
+    store.flush(force=True)
+    assert len(store._pending) == 2
+
+    # Remove fault and retry flush: total must be 20 prompt + 20 output = 40 (never 60)
+    store._conn.execute("DROP TRIGGER fail_model_b")
+    store._conn.commit()
+    store.flush(force=True)
+    assert len(store._pending) == 0
+
+    tot = store.summary()["periods"]["today"]
+    assert tot["prompt"] == 20
+    assert tot["output"] == 20
+    assert tot["total"] == 40
+    store.close()
+
+
+def test_vllm_cached_token_accounting_prefers_prompt_tokens_cached(monkeypatch, tmp_path) -> None:
+    col = server.TelemetryCollector(usage_db_path=tmp_path / "cached.db")
+    monkeypatch.setattr(col, "_discover_if_due", lambda _now: {})
+    col._discovered["http://127.0.0.1:8001"] = {
+        "id": "vllm:8001:http://127.0.0.1:8001",
+        "backend": "vllm",
+        "url": "http://127.0.0.1:8001",
+        "port": 8001,
+        "fallback_name": "qwen4",
+        "misses": 0,
+    }
+    # Simulate prefix_cache_hits updating 1 poll BEFORE prompt_tokens_total, while prompt_tokens_cached_total stays synced
+    raw_texts = [
+        """
+vllm:num_requests_running{model_name="qwen4"} 1
+vllm:prompt_tokens_total{model_name="qwen4"} 100
+vllm:prompt_tokens_by_source_total{model_name="qwen4",source="local_compute"} 100
+vllm:prompt_tokens_cached_total{model_name="qwen4"} 0
+vllm:generation_tokens_total{model_name="qwen4"} 10
+vllm:prefix_cache_queries_total{model_name="qwen4"} 200
+vllm:prefix_cache_hits_total{model_name="qwen4"} 80
+""",
+        """
+vllm:num_requests_running{model_name="qwen4"} 1
+vllm:prompt_tokens_total{model_name="qwen4"} 200
+vllm:prompt_tokens_by_source_total{model_name="qwen4",source="local_compute"} 120
+vllm:prompt_tokens_cached_total{model_name="qwen4"} 80
+vllm:generation_tokens_total{model_name="qwen4"} 30
+vllm:prefix_cache_queries_total{model_name="qwen4"} 200
+vllm:prefix_cache_hits_total{model_name="qwen4"} 80
+""",
+    ]
+    idx = {"i": 0}
+    monkeypatch.setattr(
+        server,
+        "scrape_known_endpoint",
+        lambda _op, _u, _b: server.parse_vllm_text(raw_texts[idx["i"]]),
+    )
+    col.sample_once()
+    idx["i"] = 1
+    snap = col.sample_once()
+
+    today = snap["usage"]["periods"]["today"]
+    assert today["prompt"] == 100
+    assert today["compute"] == 20
+    assert today["cached"] == 80
+    assert today["output"] == 20
+    col.close()
+
+
+def test_sglang_hit_rate_gauge_does_not_invent_cached_tokens(monkeypatch, tmp_path) -> None:
+    col = server.TelemetryCollector(usage_db_path=tmp_path / "sglang.db")
+    monkeypatch.setattr(col, "_discover_if_due", lambda _now: {})
+    col._discovered["http://127.0.0.1:8005"] = {
+        "id": "sglang:8005:http://127.0.0.1:8005",
+        "backend": "sglang",
+        "url": "http://127.0.0.1:8005",
+        "port": 8005,
+        "fallback_name": "ds",
+        "misses": 0,
+    }
+    texts = [
+        'sglang:num_running_reqs{model_name="ds"} 1\n'
+        'sglang:prompt_tokens_total{model_name="ds"} 100\n'
+        'sglang:generation_tokens_total{model_name="ds"} 50\n'
+        'sglang:cache_hit_rate{model_name="ds"} 0.10\n',
+        'sglang:num_running_reqs{model_name="ds"} 1\n'
+        'sglang:prompt_tokens_total{model_name="ds"} 100\n'
+        'sglang:generation_tokens_total{model_name="ds"} 60\n'
+        'sglang:cache_hit_rate{model_name="ds"} 0.40\n',
+    ]
+    idx = {"i": 0}
+    monkeypatch.setattr(
+        server,
+        "scrape_known_endpoint",
+        lambda _op, _u, _b: server.parse_sglang_text(texts[idx["i"]]),
+    )
+    col.sample_once()
+    idx["i"] = 1
+    snap = col.sample_once()
+
+    assert snap["engines"][0]["prefix_hit_pct"] == 40.0
+    today = snap["usage"]["periods"]["today"]
+    assert today["cached"] == 0
+    assert today["output"] == 10
+    col.close()
+
+
+def test_date_validation_strata_safety_and_ipv6_decode(monkeypatch) -> None:
+    assert server._is_valid_iso_date("2026-02-28") is True
+    assert server._is_valid_iso_date("2026-02-30") is False
+    assert server._is_valid_iso_date("2026-13-01") is False
+
+    bad_payload = json.dumps(
+        {
+            "schema_version": 1,
+            "model": "not-a-dict",
+            "work": {"active": "NaN", "queued": None},
+            "rates": {"answer_tok_s": "inf", "output_tokens_server_counter": -5},
+            "kv": "bad",
+        }
+    ).encode("utf-8")
+    monkeypatch.setattr(server, "_http_get", lambda *_a, **_kw: (200, "application/json", bad_payload))
+    parsed = server.scrape_strata(None, "http://127.0.0.1:9999")  # type: ignore[arg-type]
+    assert parsed is not None
+    assert parsed["model_name"] == "strata"
+    assert parsed["running"] == 0
+    assert parsed["direct_gen_tps"] is None
+
+    assert server._decode_proc_ipv6("00000000000000000000000000000000") == "[::1]"
+    assert server._decode_proc_ipv6("00000000000000000000000001000000") == "[::1]"
+    assert server._decode_proc_ipv6("0000000000000000FFFF00000100007F") == "127.0.0.1"
+
+
+def test_burst_concurrency_and_ollama_loaded_state(monkeypatch, tmp_path) -> None:
+    col = server.TelemetryCollector(usage_db_path=tmp_path / "burst.db")
+    monkeypatch.setattr(col, "_discover_if_due", lambda _now: {})
+    col._discovered["http://127.0.0.1:8001"] = {
+        "id": "vllm:8001:http://127.0.0.1:8001",
+        "backend": "vllm",
+        "url": "http://127.0.0.1:8001",
+        "port": 8001,
+        "fallback_name": "qwen4",
+        "misses": 0,
+    }
+    col._discovered["http://127.0.0.1:11434"] = {
+        "id": "ollama:11434:http://127.0.0.1:11434",
+        "backend": "ollama",
+        "url": "http://127.0.0.1:11434",
+        "port": 11434,
+        "fallback_name": "llama3",
+        "misses": 0,
+    }
+    steps = [
+        {"running": 4, "prompt_total": 100.0, "gen_total": 10.0},
+        {"running": 4, "prompt_total": 200.0, "gen_total": 50.0},
+        {"running": 0, "prompt_total": 200.0, "gen_total": 50.0},
+    ]
+    idx = {"i": 0}
+
+    def fake_scrape(_op, url, backend):
+        if backend == "ollama":
+            return {"backend": "ollama", "model_name": "llama3", "running": 1, "waiting": 0, "supports_tps": False}
+        s = steps[idx["i"]]
+        return {
+            "backend": "vllm",
+            "model_name": "qwen4",
+            "running": s["running"],
+            "waiting": 0,
+            "kv_ratio": 0.1,
+            "prompt_total": s["prompt_total"],
+            "local_compute_prompt": s["prompt_total"],
+            "cached_prompt_total": 0.0,
+            "gen_total": s["gen_total"],
+            "supports_tps": True,
+        }
+
+    monkeypatch.setattr(server, "scrape_known_endpoint", fake_scrape)
+    col.sample_once()
+    idx["i"] = 1
+    snap1 = col.sample_once()
+    assert snap1["recent_bursts"][0]["concurrency"] == 4
+    ollama_eng = next(e for e in snap1["engines"] if e["backend"] == "ollama")
+    assert ollama_eng["state"] == "Loaded"
+
+    # Immediately dropping running to 0 inside the 1.5s grace window must clear live concurrency while keeping peak
+    idx["i"] = 2
+    snap2 = col.sample_once()
+    assert snap2["recent_bursts"][0]["status"] == "Live"
+    assert snap2["recent_bursts"][0]["concurrency"] == 0
+    assert snap2["recent_bursts"][0]["peak_concurrency"] == 4
+    col.close()
+
+
+def test_tui_fallback_in_memory_and_compact_80x24() -> None:
+    client = tui.SourceClient("http://127.0.0.1:19999/api/metrics", allow_local_fallback=True)
+    fb = client._get_fallback()
+    assert str(fb._usage._db_path) == ":memory:"
+    client.close()
+
+    snap = {
+        "host": "dgx-spark",
+        "poll_interval_s": 1.0,
+        "gpu": {"available": True, "name": "NVIDIA GB10", "util_pct": 92.0, "temp_c": 68.0, "power_w": 45.2, "clock_sm_mhz": 2400, "compute_procs": 3},
+        "memory": {"is_unified": True, "used_gib": 97.1, "total_gib": 122.0, "avail_gib": 24.9, "pct": 79.6, "compute_gib": 81.4, "compute_total_gib": 122.0, "compute_pct": 66.7},
+        "cpu": {"pct": 8.0, "cores": 20},
+        "disk": {"read_mibs": 0.0, "write_mibs": 0.2},
+        "aggregate": {"gen_tps": 164.0, "prefill_tps": 0.0, "engines_online": 3},
+        "usage": {
+            "periods": {"today": {"total": 1730000, "output": 23600, "prompt": 1700000, "cached": 1350000}},
+            "by_model": {"today": [{"model": "qwen4-mbx-nvfp4", "prompt": 1700000, "cached": 1350000, "output": 23600, "total": 1730000}]},
+        },
+        "engines": [
+            {"id": "v1", "backend": "vllm", "url": "http://127.0.0.1:8001", "model_name": "qwen4-mbx-nvfp4", "state": "Generating", "running": 4, "waiting": 0, "kv_pct": 16.0, "gen_tps": 164.0, "prefill_tps": 0.0, "prompt_total": 40390000, "gen_total": 607400, "prefix_queries": 40000000, "prefix_hits": 36760000, "prefix_hit_pct": 91.9, "spec_active": True, "spec_per_draft": 1.54, "spec_accept_pct": 30.0, "supports_tps": True, "history": {"gen_tps": [120, 150, 164], "prefill_tps": [0, 0, 0], "kv_pct": [15, 16, 16]}},
+            {"id": "v2", "backend": "vllm", "url": "http://127.0.0.1:8002", "model_name": "ocr-mineru", "state": "Idle", "running": 0, "waiting": 0, "kv_pct": 0.0, "gen_tps": 0.0, "prefill_tps": 0.0, "prompt_total": 0, "gen_total": 0, "supports_tps": True, "history": {"gen_tps": [0], "prefill_tps": [0], "kv_pct": [0]}},
+            {"id": "v3", "backend": "vllm", "url": "http://127.0.0.1:8003", "model_name": "ocr-paddle", "state": "Idle", "running": 0, "waiting": 0, "kv_pct": 0.0, "gen_tps": 0.0, "prefill_tps": 0.0, "prompt_total": 0, "gen_total": 0, "supports_tps": True, "history": {"gen_tps": [0], "prefill_tps": [0], "kv_pct": [0]}},
+        ],
+        "recent_bursts": [
+            {"time": "16:20:01", "model": "qwen4-mbx-nvfp4", "status": "Live", "concurrency": 4, "prompt": 1600000, "reused": 1300000, "output": 77600, "tok_s": 123.6, "duration_s": 628.0},
+            {"time": "16:10:01", "model": "qwen4-mbx-nvfp4", "status": "Done", "concurrency": 2, "prompt": 84300, "reused": 70000, "output": 602, "tok_s": 31.7, "duration_s": 19.0},
+            {"time": "16:00:01", "model": "qwen4-mbx-nvfp4", "status": "Done", "concurrency": 1, "prompt": 50400, "reused": 40000, "output": 400, "tok_s": 50.0, "duration_s": 8.0},
+            {"time": "15:50:01", "model": "qwen4-mbx-nvfp4", "status": "Done", "concurrency": 1, "prompt": 25300, "reused": 20000, "output": 891, "tok_s": 63.6, "duration_s": 14.0},
+        ],
+        "history": {"gpu_util": [90, 92], "gpu_temp": [66, 68], "gpu_power": [44, 45], "mem_pct": [79, 80], "cpu_pct": [6, 8], "disk_total": [0.1, 0.2]},
+    }
+    for lang in ("zh", "en"):
+        console = Console(record=True, width=80, height=24)
+        console.print(tui.build_view(snap, "v1", False, "API", tui.DEFAULT_API, None, 80, 24, 0, lang))
+        lines = console.export_text().splitlines()
+        assert len(lines) <= 24, f"{lang} rendered {len(lines)} lines at 80x24"

@@ -22,6 +22,7 @@ import json
 import math
 import os
 import re
+import signal
 import socket
 import sqlite3
 import sys
@@ -216,11 +217,65 @@ def _decode_proc_ipv4(hex_addr: str) -> str:
         return "127.0.0.1"
 
 
+def _decode_proc_ipv6(hex_addr: str) -> str | None:
+    try:
+        if len(hex_addr) != 32:
+            return None
+        words = [int(hex_addr[i : i + 8], 16) for i in range(0, 32, 8)]
+        raw = b"".join(w.to_bytes(4, sys.byteorder) for w in words)
+        addr = ipaddress.IPv6Address(raw)
+        if addr.ipv4_mapped is not None:
+            ip4 = str(addr.ipv4_mapped)
+            return "127.0.0.1" if ip4 == "0.0.0.0" else ip4
+        if addr.is_unspecified or addr.is_loopback:
+            return "[::1]"
+        if addr.is_link_local:
+            return None
+        return f"[{addr}]"
+    except Exception:
+        return None
+
+
+def _is_valid_iso_date(value: str) -> bool:
+    if not DATE_RE.match(value):
+        return False
+    try:
+        date.fromisoformat(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _finite_float(val: Any, default: float = 0.0) -> float:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return default
+    return f if math.isfinite(f) and f >= 0.0 else default
+
+
+def _finite_opt_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) and f >= 0.0 else None
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    return int(round(_finite_float(val, float(default))))
+
+
 def scan_local_listening_urls(exclude_port: int) -> list[str]:
     """Read /proc/net/tcp{,6} (no root, no docker.sock) for local listening ports."""
-    by_port: dict[int, str] = {}
+    v4_by_port: dict[int, str] = {}
+    v6_by_port: dict[int, str] = {}
 
-    # IPv4 sockets first (preferred when both v4 and v6 listen on the same port)
+    # IPv4 sockets
     try:
         with open("/proc/net/tcp", "r", encoding="utf-8") as f:
             for line in f.readlines()[1:]:
@@ -233,28 +288,41 @@ def scan_local_listening_urls(exclude_port: int) -> list[str]:
                     continue
                 host = _decode_proc_ipv4(ip_hex)
                 # Prefer loopback when a port binds both 127.0.0.1 and a LAN IP
-                if port not in by_port or host == "127.0.0.1":
-                    by_port[port] = host
+                if port not in v4_by_port or host == "127.0.0.1":
+                    v4_by_port[port] = host
     except Exception:
         pass
 
-    # IPv6 sockets (dual-stack :: listeners)
+    # IPv6 sockets (dual-stack :: and IPv6-only listeners)
     try:
         with open("/proc/net/tcp6", "r", encoding="utf-8") as f:
             for line in f.readlines()[1:]:
                 parts = line.split()
                 if len(parts) < 4 or parts[3] != "0A":
                     continue
-                _, port_hex = parts[1].split(":")
+                ip_hex, port_hex = parts[1].split(":")
                 port = int(port_hex, 16)
                 if port == exclude_port or not (SCAN_PORT_MIN <= port <= SCAN_PORT_MAX):
                     continue
-                if port not in by_port:
-                    by_port[port] = "127.0.0.1"
+                host = _decode_proc_ipv6(ip_hex)
+                if host is None:
+                    continue
+                if port not in v6_by_port or host in ("[::1]", "127.0.0.1"):
+                    v6_by_port[port] = host
     except Exception:
         pass
 
-    return [f"http://{by_port[p]}:{p}" for p in sorted(by_port)]
+    urls: list[str] = []
+    for p in sorted(set(v4_by_port) | set(v6_by_port)):
+        if p in v4_by_port:
+            v4_url = f"http://{v4_by_port[p]}:{p}"
+            urls.append(v4_url)
+            v6_host = v6_by_port.get(p)
+            if v6_host and v6_host not in ("[::1]", "127.0.0.1", v4_by_port[p]):
+                urls.append(f"http://{v6_host}:{p}")
+        else:
+            urls.append(f"http://{v6_by_port[p]}:{p}")
+    return urls
 
 
 # ---------------------------------------------------------------------------
@@ -268,6 +336,7 @@ def parse_vllm_text(text: str) -> dict[str, Any] | None:
         "vllm:num_requests_waiting",
         "vllm:kv_cache_usage_perc",
         "vllm:prompt_tokens_total",
+        "vllm:prompt_tokens_cached_total",
         "vllm:prompt_tokens_by_source_total",
         "vllm:generation_tokens_total",
         "vllm:prefix_cache_queries_total",
@@ -280,6 +349,7 @@ def parse_vllm_text(text: str) -> dict[str, Any] | None:
     sums: dict[str, float] = {}
     kv_per_replica: dict[tuple[str, str], float] = {}
     local_compute_prompt: float | None = None
+    local_cache_hit_prompt: float | None = None
     finished_ok = 0.0
     finished_other = 0.0
     model_names: list[str] = []
@@ -313,8 +383,11 @@ def parse_vllm_text(text: str) -> dict[str, Any] | None:
             rk = (labels.get("model_name", ""), labels.get("engine", "0"))
             kv_per_replica[rk] = min(1.0, val)
         elif name == "vllm:prompt_tokens_by_source_total":
-            if labels.get("source") == "local_compute":
+            src = labels.get("source")
+            if src == "local_compute":
                 local_compute_prompt = (local_compute_prompt or 0.0) + val
+            elif src == "local_cache_hit":
+                local_cache_hit_prompt = (local_cache_hit_prompt or 0.0) + val
         elif name == "vllm:request_success_total":
             if labels.get("finished_reason", "") in ("stop", "length"):
                 finished_ok += val
@@ -326,6 +399,12 @@ def parse_vllm_text(text: str) -> dict[str, Any] | None:
     if "vllm:prompt_tokens_total" not in seen or "vllm:generation_tokens_total" not in seen:
         return None
 
+    cached_prompt_total: float | None = None
+    if "vllm:prompt_tokens_cached_total" in seen:
+        cached_prompt_total = sums.get("vllm:prompt_tokens_cached_total", 0.0)
+    elif local_cache_hit_prompt is not None:
+        cached_prompt_total = local_cache_hit_prompt
+
     return {
         "backend": "vllm",
         "model_name": model_names[0] if model_names else None,
@@ -334,6 +413,7 @@ def parse_vllm_text(text: str) -> dict[str, Any] | None:
         "kv_ratio": max(kv_per_replica.values()) if kv_per_replica else 0.0,
         "prompt_total": sums.get("vllm:prompt_tokens_total", 0.0),
         "local_compute_prompt": local_compute_prompt,
+        "cached_prompt_total": cached_prompt_total,
         "gen_total": sums.get("vllm:generation_tokens_total", 0.0),
         "prefix_queries": sums.get("vllm:prefix_cache_queries_total", 0.0),
         "prefix_hits": sums.get("vllm:prefix_cache_hits_total", 0.0),
@@ -395,6 +475,7 @@ def parse_sglang_text(text: str) -> dict[str, Any] | None:
         return None
 
     prompt_tot = sums.get("sglang:prompt_tokens_total", 0.0)
+    has_cached_counter = "sglang:cached_tokens_total" in seen
     cached_tot = sums.get("sglang:cached_tokens_total", 0.0)
     return {
         "backend": "sglang",
@@ -403,10 +484,12 @@ def parse_sglang_text(text: str) -> dict[str, Any] | None:
         "waiting": int(round(sums.get("sglang:num_queue_reqs", 0.0))),
         "kv_ratio": max(kv_vals) if kv_vals else 0.0,
         "prompt_total": prompt_tot,
-        "local_compute_prompt": max(0.0, prompt_tot - cached_tot) if cached_tot > 0 else None,
+        "local_compute_prompt": max(0.0, prompt_tot - cached_tot) if has_cached_counter else None,
+        "cached_prompt_total": cached_tot if has_cached_counter else None,
         "gen_total": sums.get("sglang:generation_tokens_total", 0.0),
-        "prefix_queries": prompt_tot if cached_tot > 0 else (100.0 if hit_rates else 0.0),
-        "prefix_hits": cached_tot if cached_tot > 0 else (hit_rates[0] * 100.0 if hit_rates else 0.0),
+        "prefix_queries": prompt_tot if has_cached_counter else 0.0,
+        "prefix_hits": cached_tot if has_cached_counter else 0.0,
+        "direct_prefix_hit_pct": round(hit_rates[0] * 100.0, 1) if (not has_cached_counter and hit_rates) else None,
         "spec_drafts": 0.0,
         "spec_draft_tokens": 0.0,
         "spec_accepted": 0.0,
@@ -498,22 +581,31 @@ def scrape_strata(opener: urllib.request.OpenerDirector, url: str) -> dict[str, 
         return None
     if not isinstance(data, dict) or data.get("schema_version") != 1:
         return None
-    model = data.get("model") or {}
-    work = data.get("work") or {}
-    rates = data.get("rates") or {}
-    kv = data.get("kv") or {}
-    mname = _clean_label(model.get("id") or model.get("name") or "strata", 48)
-    out_cnt = float(rates.get("output_tokens_server_counter") or 0.0)
-    in_cnt = float(rates.get("prompt_tokens_server_counter") or 0.0)
-    kv_fill = float(kv.get("fill_ratio") or 0.0)
+    model = data.get("model")
+    work = data.get("work")
+    rates = data.get("rates")
+    kv = data.get("kv")
+    if not isinstance(model, dict):
+        model = {}
+    if not isinstance(work, dict):
+        work = {}
+    if not isinstance(rates, dict):
+        rates = {}
+    if not isinstance(kv, dict):
+        kv = {}
+    mname = _clean_label(model.get("id") or model.get("name") or "strata", 48) or "strata"
+    out_cnt = _finite_float(rates.get("output_tokens_server_counter"), 0.0)
+    in_cnt = _finite_float(rates.get("prompt_tokens_server_counter"), 0.0)
+    kv_fill = _finite_float(kv.get("fill_ratio"), 0.0)
     return {
         "backend": "strata",
         "model_name": mname,
-        "running": int(work.get("active") or 0),
-        "waiting": int(work.get("queued") or 0),
+        "running": _safe_int(work.get("active"), 0),
+        "waiting": _safe_int(work.get("queued"), 0),
         "kv_ratio": max(0.0, min(1.0, kv_fill)),
         "prompt_total": in_cnt,
         "local_compute_prompt": None,
+        "cached_prompt_total": None,
         "gen_total": out_cnt,
         "prefix_queries": 0.0,
         "prefix_hits": 0.0,
@@ -522,8 +614,8 @@ def scrape_strata(opener: urllib.request.OpenerDirector, url: str) -> dict[str, 
         "spec_accepted": 0.0,
         "finished_ok": 0.0,
         "finished_other": 0.0,
-        "direct_gen_tps": float(rates["answer_tok_s"]) if isinstance(rates.get("answer_tok_s"), (int, float)) else None,
-        "direct_prefill_tps": float(rates["prefill_tok_s"]) if isinstance(rates.get("prefill_tok_s"), (int, float)) else None,
+        "direct_gen_tps": _finite_opt_float(rates.get("answer_tok_s")),
+        "direct_prefill_tps": _finite_opt_float(rates.get("prefill_tok_s")),
         "supports_tps": True,
     }
 
@@ -938,6 +1030,10 @@ class UsageStore:
                 self._pending.clear()
                 self._last_flush_mono = now
             except Exception as exc:
+                try:
+                    self._conn.rollback()
+                except Exception:
+                    pass
                 print(f"[llm-pulse] usage db flush error: {exc}", file=sys.stderr, flush=True)
 
     def close(self) -> None:
@@ -1144,6 +1240,8 @@ class TelemetryCollector:
                 if eid in self._active_burst:
                     self._finalize_burst(eid, "Lost")
                 self._discovered.pop(url, None)
+                self._prev_engine.pop(eid, None)
+                self._engine_hist.pop(eid, None)
 
         self._last_listening_set = current_set
         fresh_samples: dict[str, dict[str, Any]] = {}
@@ -1153,7 +1251,14 @@ class TelemetryCollector:
                 continue
             if len(self._discovered) >= MAX_DISCOVERED_ENGINES:
                 break
-            found = probe_endpoint(self._opener, url)
+            try:
+                found = probe_endpoint(self._opener, url)
+            except Exception as exc:
+                if now_mono - self._last_error_log_mono > 30.0:
+                    print(f"[llm-pulse] probe error on {url}: {exc}", file=sys.stderr, flush=True)
+                    self._last_error_log_mono = now_mono
+                self._neg_cache[url] = now_mono + NEGATIVE_CACHE_TTL
+                continue
             if found == "auth_rejected":
                 self._neg_cache[url] = now_mono + AUTH_NEGATIVE_CACHE_TTL
                 continue
@@ -1294,6 +1399,8 @@ class TelemetryCollector:
                     self._finalize_burst(eid, "Lost")
                 if meta["misses"] >= 3:
                     self._discovered.pop(url, None)
+                    self._prev_engine.pop(eid, None)
+                    self._engine_hist.pop(eid, None)
                 continue
 
             meta["misses"] = 0
@@ -1306,6 +1413,7 @@ class TelemetryCollector:
             kv_pct = round(float(raw.get("kv_ratio", 0.0)) * 100.0, 1)
             prompt_tot = float(raw.get("prompt_total", 0.0))
             compute_prompt_tot = raw.get("local_compute_prompt")
+            cached_prompt_tot = raw.get("cached_prompt_total")
             gen_tot = float(raw.get("gen_total", 0.0))
             pfx_q = float(raw.get("prefix_queries", 0.0))
             pfx_h = float(raw.get("prefix_hits", 0.0))
@@ -1328,6 +1436,11 @@ class TelemetryCollector:
                         and prev["compute_prompt"] is not None
                         and compute_prompt_tot < prev["compute_prompt"]
                     )
+                    or (
+                        cached_prompt_tot is not None
+                        and prev.get("cached_prompt") is not None
+                        and cached_prompt_tot < prev["cached_prompt"]
+                    )
                 ):
                     reset_detected = True
                     if eid in self._active_burst:
@@ -1336,21 +1449,33 @@ class TelemetryCollector:
 
             d_prompt = 0.0
             d_compute_prompt = 0.0
+            d_cached = 0.0
             d_gen = 0.0
-            d_pfx_h = 0.0
             engine_dt = POLL_INTERVAL
             prev_mono = scrape_mono - POLL_INTERVAL
 
             if prev is not None and not reset_detected:
                 prev_mono = prev["mono"]
                 engine_dt = max(0.1, scrape_mono - prev_mono)
-                d_prompt = prompt_tot - prev["prompt"]
-                d_gen = gen_tot - prev["gen"]
-                d_pfx_h = max(0.0, pfx_h - prev["pfx_h"])
-                if compute_prompt_tot is not None and prev["compute_prompt"] is not None:
+                d_prompt = max(0.0, prompt_tot - prev["prompt"])
+                d_gen = max(0.0, gen_tot - prev["gen"])
+                has_compute_delta = compute_prompt_tot is not None and prev["compute_prompt"] is not None
+                has_cached_delta = cached_prompt_tot is not None and prev.get("cached_prompt") is not None
+                if has_compute_delta:
                     d_compute_prompt = max(0.0, compute_prompt_tot - prev["compute_prompt"])
+                if has_cached_delta:
+                    d_cached = max(0.0, cached_prompt_tot - prev["cached_prompt"])
+                elif has_compute_delta:
+                    d_cached = max(0.0, d_prompt - d_compute_prompt)
                 else:
-                    d_compute_prompt = max(0.0, d_prompt - d_pfx_h)
+                    d_cached = max(0.0, pfx_h - prev["pfx_h"])
+                if not has_compute_delta:
+                    d_compute_prompt = max(0.0, d_prompt - d_cached)
+
+                # Keep accounting components internally consistent with prompt_total
+                d_compute_prompt = min(d_compute_prompt, d_prompt)
+                d_cached = min(d_cached, max(0.0, d_prompt - d_compute_prompt))
+
                 if supports_tps and (d_prompt > 0.0 or d_gen > 0.0):
                     self._usage.record(
                         wall_ts=scrape_wall,
@@ -1358,7 +1483,7 @@ class TelemetryCollector:
                         backend=backend,
                         prompt=d_prompt,
                         compute_prompt=d_compute_prompt,
-                        cached=d_pfx_h,
+                        cached=d_cached,
                         output=d_gen,
                     )
 
@@ -1367,6 +1492,7 @@ class TelemetryCollector:
                 "model_name": model_name,
                 "prompt": prompt_tot,
                 "compute_prompt": compute_prompt_tot,
+                "cached_prompt": cached_prompt_tot,
                 "gen": gen_tot,
                 "pfx_h": pfx_h,
             }
@@ -1390,7 +1516,7 @@ class TelemetryCollector:
             eh["kv_pct"].append(kv_pct)
 
             if not supports_tps:
-                state = "Generating" if running > 0 else "Idle"
+                state = "Loaded" if running > 0 else "Idle"
             elif gen_tps > 0.0 or (running > 0 and d_compute_prompt == 0 and d_prompt == 0):
                 state = "Generating"
             elif prefill_tps > 0.0 or prompt_tps > 0.0 or running > 0:
@@ -1415,7 +1541,7 @@ class TelemetryCollector:
                             "min_dur": engine_dt,
                             "model": model_name,
                             "engine_id": eid,
-                            "running": max(1, running),
+                            "running": max(0, running),
                             "peak_running": max(1, running),
                             "prompt": 0.0,
                             "reused": 0.0,
@@ -1423,15 +1549,20 @@ class TelemetryCollector:
                         }
                         self._active_burst[eid] = burst
                     burst["last_active_mono"] = scrape_mono
-                    burst["running"] = max(1, running) if running > 0 else burst.get("running", 1)
-                    burst["peak_running"] = max(burst.get("peak_running", 1), running)
+                    burst["running"] = max(0, running)
+                    burst["peak_running"] = max(burst.get("peak_running", 1), max(1, running))
                     burst["prompt"] += d_prompt
-                    burst["reused"] += d_pfx_h
+                    burst["reused"] += d_cached
                     burst["output"] += d_gen
-                elif burst is not None and (scrape_mono - burst["last_active_mono"]) >= 1.5:
-                    self._finalize_burst(eid, "Done")
+                elif burst is not None:
+                    burst["running"] = 0
+                    if (scrape_mono - burst["last_active_mono"]) >= 1.5:
+                        self._finalize_burst(eid, "Done")
 
-            prefix_hit_pct = round((pfx_h / pfx_q * 100.0) if pfx_q > 0 else 0.0, 1)
+            if raw.get("direct_prefix_hit_pct") is not None:
+                prefix_hit_pct = round(float(raw["direct_prefix_hit_pct"]), 1)
+            else:
+                prefix_hit_pct = round((pfx_h / pfx_q * 100.0) if pfx_q > 0 else 0.0, 1)
             spec_active = spec_drafts > 0
             spec_accept_pct = round((spec_acc / spec_dtok * 100.0) if spec_dtok > 0 else 0.0, 1)
             spec_per_draft = round((spec_acc / spec_drafts) if spec_drafts > 0 else 0.0, 2)
@@ -1492,6 +1623,7 @@ class TelemetryCollector:
 
         snap = {
             "ts": round(now_wall, 3),
+            "poll_interval_s": POLL_INTERVAL,
             "host": _clean_label(os.uname().nodename, 64),
             "discovery": {
                 "mode": "auto",
@@ -1564,6 +1696,34 @@ class BoundedHTTPServer(ThreadingHTTPServer):
         self.req_sem = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
         super().__init__(server_address, handler_cls)
 
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self.req_sem.acquire(blocking=False):
+            try:
+                request.settimeout(1.0)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: text/plain; charset=utf-8\r\n"
+                    b"Content-Length: 4\r\n"
+                    b"Connection: close\r\n\r\nBusy"
+                )
+            except Exception:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.req_sem.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.req_sem.release()
+
 
 class Handler(BaseHTTPRequestHandler):
     def setup(self) -> None:
@@ -1608,85 +1768,78 @@ class Handler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"Forbidden", head_only=head_only)
             return
 
-        if not server.req_sem.acquire(blocking=False):
-            self._send(HTTPStatus.SERVICE_UNAVAILABLE, "text/plain; charset=utf-8", b"Busy", head_only=head_only)
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/index.html"):
+            try:
+                body = INDEX_HTML.read_bytes()
+            except FileNotFoundError:
+                self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"index.html not found", head_only=head_only)
+                return
+            self._send(HTTPStatus.OK, "text/html; charset=utf-8", body, is_html=True, head_only=head_only)
             return
 
-        try:
-            path = self.path.split("?", 1)[0]
-            if path in ("/", "/index.html"):
-                try:
-                    body = INDEX_HTML.read_bytes()
-                except FileNotFoundError:
-                    self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"index.html not found", head_only=head_only)
+        if path == "/app.js":
+            try:
+                body = APP_JS.read_bytes()
+            except FileNotFoundError:
+                self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"app.js not found", head_only=head_only)
+                return
+            self._send(HTTPStatus.OK, "application/javascript; charset=utf-8", body, head_only=head_only)
+            return
+
+        if path.startswith("/fonts/"):
+            fname = path[len("/fonts/"):]
+            if fname in ALLOWED_FONTS:
+                fpath = FONTS_DIR / fname
+                if fpath.is_file():
+                    self._send(
+                        HTTPStatus.OK,
+                        "font/woff2",
+                        fpath.read_bytes(),
+                        cache_control="public, max-age=86400",
+                        head_only=head_only,
+                    )
                     return
-                self._send(HTTPStatus.OK, "text/html; charset=utf-8", body, is_html=True, head_only=head_only)
-                return
-
-            if path == "/app.js":
-                try:
-                    body = APP_JS.read_bytes()
-                except FileNotFoundError:
-                    self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"app.js not found", head_only=head_only)
-                    return
-                self._send(HTTPStatus.OK, "application/javascript; charset=utf-8", body, head_only=head_only)
-                return
-
-            if path.startswith("/fonts/"):
-                fname = path[len("/fonts/"):]
-                if fname in ALLOWED_FONTS:
-                    fpath = FONTS_DIR / fname
-                    if fpath.is_file():
-                        self._send(
-                            HTTPStatus.OK,
-                            "font/woff2",
-                            fpath.read_bytes(),
-                            cache_control="public, max-age=86400",
-                            head_only=head_only,
-                        )
-                        return
-                self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found", head_only=head_only)
-                return
-
-            if path == "/api/metrics":
-                snap, _, _ = server.collector.get_snapshot_with_freshness()
-                body = json.dumps(snap, ensure_ascii=False, allow_nan=False).encode("utf-8")
-                self._send(HTTPStatus.OK, "application/json; charset=utf-8", body, head_only=head_only)
-                return
-
-            if path == "/api/usage":
-                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-                start_d = (qs.get("from") or [None])[0]
-                end_d = (qs.get("to") or [None])[0]
-                period = (qs.get("period") or ["today"])[0]
-                if start_d is not None or end_d is not None:
-                    if (start_d and not DATE_RE.match(start_d)) or (end_d and not DATE_RE.match(end_d)):
-                        self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", b'{"error":"invalid date format, use YYYY-MM-DD"}', head_only=head_only)
-                        return
-                    if start_d and end_d and start_d > end_d:
-                        self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", b'{"error":"from must be <= to"}', head_only=head_only)
-                        return
-                    res = server.collector.query_usage(start_day=start_d, end_day=end_d)
-                else:
-                    if period not in ("today", "yesterday", "7d", "30d", "all"):
-                        self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", b'{"error":"invalid period"}', head_only=head_only)
-                        return
-                    res = server.collector.query_usage(period=period)
-                body = json.dumps(res, ensure_ascii=False, allow_nan=False).encode("utf-8")
-                self._send(HTTPStatus.OK, "application/json; charset=utf-8", body, head_only=head_only)
-                return
-
-            if path == "/api/health":
-                _, age, stale = server.collector.get_snapshot_with_freshness()
-                code = HTTPStatus.SERVICE_UNAVAILABLE if stale else HTTPStatus.OK
-                payload = {"ok": not stale, "collector_age_s": round(age, 1), "stale": stale}
-                body = json.dumps(payload, allow_nan=False).encode("utf-8")
-                self._send(code, "application/json; charset=utf-8", body, head_only=head_only)
-                return
-
             self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found", head_only=head_only)
-        finally:
-            server.req_sem.release()
+            return
+
+        if path == "/api/metrics":
+            snap, _, _ = server.collector.get_snapshot_with_freshness()
+            body = json.dumps(snap, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            self._send(HTTPStatus.OK, "application/json; charset=utf-8", body, head_only=head_only)
+            return
+
+        if path == "/api/usage":
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            start_d = (qs.get("from") or [None])[0]
+            end_d = (qs.get("to") or [None])[0]
+            period = (qs.get("period") or ["today"])[0]
+            if start_d is not None or end_d is not None:
+                if (start_d and not _is_valid_iso_date(start_d)) or (end_d and not _is_valid_iso_date(end_d)):
+                    self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", b'{"error":"invalid date, use valid YYYY-MM-DD"}', head_only=head_only)
+                    return
+                if start_d and end_d and start_d > end_d:
+                    self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", b'{"error":"from must be <= to"}', head_only=head_only)
+                    return
+                res = server.collector.query_usage(start_day=start_d, end_day=end_d)
+            else:
+                if period not in ("today", "yesterday", "7d", "30d", "all"):
+                    self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", b'{"error":"invalid period"}', head_only=head_only)
+                    return
+                res = server.collector.query_usage(period=period)
+            body = json.dumps(res, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            self._send(HTTPStatus.OK, "application/json; charset=utf-8", body, head_only=head_only)
+            return
+
+        if path == "/api/health":
+            _, age, stale = server.collector.get_snapshot_with_freshness()
+            code = HTTPStatus.SERVICE_UNAVAILABLE if stale else HTTPStatus.OK
+            payload = {"ok": not stale, "collector_age_s": round(age, 1), "stale": stale}
+            body = json.dumps(payload, allow_nan=False).encode("utf-8")
+            self._send(code, "application/json; charset=utf-8", body, head_only=head_only)
+            return
+
+        self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found", head_only=head_only)
 
 
 def _poll_loop(collector: TelemetryCollector, stop_evt: threading.Event) -> None:
@@ -1734,6 +1887,15 @@ def run_server(
     worker.start()
 
     srv = BoundedHTTPServer((BIND_HOST, BIND_PORT), Handler, collector)
+
+    def _handle_term(signum: int, _frame: Any) -> None:
+        stop_evt.set()
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    prev_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_term)
+
     print(f"LLM Pulse listening on http://{BIND_HOST}:{BIND_PORT} (auto-discovery enabled)", flush=True)
     try:
         srv.serve_forever()
@@ -1741,8 +1903,11 @@ def run_server(
         pass
     finally:
         stop_evt.set()
+        worker.join(timeout=3.0)
         srv.server_close()
         collector.close()
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def main() -> None:

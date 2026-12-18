@@ -75,6 +75,7 @@ curl -fsSL https://raw.githubusercontent.com/leter/llm-pulse/main/install.sh | b
 docker build -t llm-pulse .
 docker run -d --name llm-pulse \
   --network=host --gpus all \
+  -v llm-pulse-data:/data \
   -e LLM_PULSE_BIND=0.0.0.0 \
   -e LLM_PULSE_PORT=3001 \
   -e LLM_PULSE_ALLOWED_CIDRS=127.0.0.0/8,::1/128,192.168.1.0/24 \
