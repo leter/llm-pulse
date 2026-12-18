@@ -67,6 +67,8 @@
       cacheKvVal: (pct) => `KV ${pct}%`,
       cacheSpecSub: (mul, pct) => `投机 ${mul}×（${pct}%）`,
       cachePrefixSub: (h, q) => `命中 ${h} / ${q}`,
+      cacheGaugeSub: '实时缓存命中率',
+      dailyTrunc: (shown, total) => ` · 近 ${shown}/${total} 天`,
       cacheNone: '无在线引擎',
       cpuSub: (cores, host) => `${cores} 核心 · ${host}`,
       diskSub: (w) => `写入 ${w} MiB/s`,
@@ -183,6 +185,8 @@
       cacheKvVal: (pct) => `KV ${pct}%`,
       cacheSpecSub: (mul, pct) => `spec ${mul}× (${pct}%)`,
       cachePrefixSub: (h, q) => `prefix ${h} / ${q}`,
+      cacheGaugeSub: 'live cache hit rate',
+      dailyTrunc: (shown, total) => ` · latest ${shown}/${total}d`,
       cacheNone: 'no active engine',
       cpuSub: (cores, host) => `${cores} cores · ${host}`,
       diskSub: (w) => `write ${w} MiB/s`,
@@ -698,10 +702,11 @@
 
     if (tableMode === 'daily') {
       const view = activeUsageView(data);
-      setText('tbl-title', d.tblDailyTitle);
-      setText('tbl-sub', `${d.periods[selectedPeriod] || selectedPeriod} · ${view.rangeLabel}`);
-      buildTableHead(d.tblDailyCols);
       const rows = view.daily.slice(-7).reverse();
+      const truncNote = view.daily.length > rows.length ? d.dailyTrunc(rows.length, view.daily.length) : '';
+      setText('tbl-title', d.tblDailyTitle);
+      setText('tbl-sub', `${d.periods[selectedPeriod] || selectedPeriod} · ${view.rangeLabel}${truncNote}`);
+      buildTableHead(d.tblDailyCols);
       if (rows.length === 0) {
         const tr = document.createElement('tr');
         const td = document.createElement('td');
@@ -1001,7 +1006,7 @@
     let cacheGaugePct = 0;
     let cacheGaugeTone = 'green';
     if (eng) {
-      const hasPrefix = eng.prefix_queries > 0;
+      const hasPrefix = Boolean(eng.has_prefix_hit_pct) || eng.prefix_queries > 0;
       const hitText = hasPrefix
         ? d.cacheHitVal(Number(eng.prefix_hit_pct).toFixed(1))
         : d.cacheKvVal(Number(eng.kv_pct).toFixed(1));
@@ -1013,7 +1018,7 @@
         's-cache',
         eng.spec_active
           ? d.cacheSpecSub(Number(eng.spec_per_draft).toFixed(2), Number(eng.spec_accept_pct).toFixed(0))
-          : d.cachePrefixSub(fmtNum(eng.prefix_hits), fmtNum(eng.prefix_queries))
+          : (eng.prefix_queries > 0 ? d.cachePrefixSub(fmtNum(eng.prefix_hits), fmtNum(eng.prefix_queries)) : (hasPrefix ? d.cacheGaugeSub : d.cachePrefixSub(0, 0)))
       );
     } else {
       setText('v-cache', '--');
@@ -1042,15 +1047,17 @@
     setWaveBar('b-kv', kvPct, kvPct >= 85 ? 'amber' : 'green', false);
 
     setText('bn-ai', isUnified ? d.bars.ai : d.barVram);
-    if (mem.compute_gib != null && mem.compute_pct != null) {
-      const denom = mem.compute_total_gib || mem.total_gib || 0;
-      const cp = Number(mem.compute_pct);
+    const hasGpuVram = !isUnified && gpu.vram_used_gib != null && gpu.vram_total_gib;
+    if (hasGpuVram || (mem.compute_gib != null && mem.compute_pct != null)) {
+      const usedG = hasGpuVram ? Number(gpu.vram_used_gib) : Number(mem.compute_gib);
+      const denom = hasGpuVram ? Number(gpu.vram_total_gib) : Number(mem.compute_total_gib || mem.total_gib || 0);
+      const cp = hasGpuVram ? (denom > 0 ? (usedG / denom) * 100 : 0) : Number(mem.compute_pct);
       setText('bp-ai', `${cp.toFixed(0)}%`);
       setText(
         'b-ai-text',
         isUnified
-          ? d.barAiMeta(Number(mem.compute_gib).toFixed(1), Number(denom).toFixed(1))
-          : d.barVramMeta(Number(mem.compute_gib).toFixed(1), Number(denom).toFixed(1))
+          ? d.barAiMeta(usedG.toFixed(1), denom.toFixed(1))
+          : d.barVramMeta(usedG.toFixed(1), denom.toFixed(1))
       );
       setWaveBar('b-ai', cp, cp >= 90 ? 'amber' : 'green', false);
     } else {
@@ -1228,10 +1235,9 @@
   const alertDismiss = document.getElementById('alert-dismiss');
   if (alertDismiss) {
     alertDismiss.addEventListener('click', () => {
-      if (lastData && Array.isArray(lastData.alerts)) {
-        lastData.alerts.forEach((a) => dismissedAlertIds.add(a.id));
-      }
-      renderAlerts([]);
+      const active = lastData && Array.isArray(lastData.alerts) ? lastData.alerts : [];
+      active.forEach((a) => dismissedAlertIds.add(a.id));
+      renderAlerts(active);
     });
   }
   const btnExpCsv = document.getElementById('btn-exp-csv');

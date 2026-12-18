@@ -103,7 +103,7 @@ def test_burst_rate_consistency_and_tui_markup_safety(monkeypatch, tmp_path) -> 
         },
     ]
     state = {"i": 0}
-    monkeypatch.setattr(col, "_discover_if_due", lambda _now: {})
+    monkeypatch.setattr(col, "_discover_if_due", lambda _now, **_kw: {})
     col._discovered["http://127.0.0.1:8001"] = {
         "id": "vllm:8001:http://127.0.0.1:8001",
         "backend": "vllm",
@@ -200,7 +200,7 @@ def test_usage_store_flush_rollback_no_double_count(tmp_path) -> None:
 
 def test_vllm_cached_token_accounting_prefers_prompt_tokens_cached(monkeypatch, tmp_path) -> None:
     col = server.TelemetryCollector(usage_db_path=tmp_path / "cached.db")
-    monkeypatch.setattr(col, "_discover_if_due", lambda _now: {})
+    monkeypatch.setattr(col, "_discover_if_due", lambda _now, **_kw: {})
     col._discovered["http://127.0.0.1:8001"] = {
         "id": "vllm:8001:http://127.0.0.1:8001",
         "backend": "vllm",
@@ -250,7 +250,7 @@ vllm:prefix_cache_hits_total{model_name="qwen4"} 80
 
 def test_sglang_hit_rate_gauge_does_not_invent_cached_tokens(monkeypatch, tmp_path) -> None:
     col = server.TelemetryCollector(usage_db_path=tmp_path / "sglang.db")
-    monkeypatch.setattr(col, "_discover_if_due", lambda _now: {})
+    monkeypatch.setattr(col, "_discover_if_due", lambda _now, **_kw: {})
     col._discovered["http://127.0.0.1:8005"] = {
         "id": "sglang:8005:http://127.0.0.1:8005",
         "backend": "sglang",
@@ -314,7 +314,7 @@ def test_date_validation_strata_safety_and_ipv6_decode(monkeypatch) -> None:
 
 def test_burst_concurrency_and_ollama_loaded_state(monkeypatch, tmp_path) -> None:
     col = server.TelemetryCollector(usage_db_path=tmp_path / "burst.db")
-    monkeypatch.setattr(col, "_discover_if_due", lambda _now: {})
+    monkeypatch.setattr(col, "_discover_if_due", lambda _now, **_kw: {})
     col._discovered["http://127.0.0.1:8001"] = {
         "id": "vllm:8001:http://127.0.0.1:8001",
         "backend": "vllm",
@@ -541,5 +541,198 @@ def test_tui_daily_mode_standby_and_multi_gpu_render() -> None:
     assert "qwen3-asr (待机)" in txt
     assert "TTFT 320ms" in txt
     assert "[G0]" in txt
+    assert "18.0/24 GiB" in txt
+    assert "30.0/48" not in txt
+    assert "120.0K" in txt
     assert "2026-12-18" in txt
     assert "温度提醒" in txt
+
+    # Compact 80x24 must still surface alerts without overflowing 24 lines
+    compact = Console(record=True, width=80, height=24)
+    compact.print(tui.build_view(snap, "v1", False, "API", tui.DEFAULT_API, None, 80, 24, 0, "zh", "7d", "daily", 0))
+    ctext = compact.export_text()
+    assert "▲1" in ctext
+    assert len(ctext.splitlines()) <= 24
+
+
+def test_rolling_ttft_expires_and_sglang_hit_flag(monkeypatch, tmp_path) -> None:
+    col = server.TelemetryCollector(usage_db_path=tmp_path / "ttft.db")
+    monkeypatch.setattr(col, "_discover_if_due", lambda _now, **_kw: {})
+    col._discovered["http://127.0.0.1:8001"] = {
+        "id": "vllm:8001:http://127.0.0.1:8001",
+        "backend": "vllm",
+        "url": "http://127.0.0.1:8001",
+        "port": 8001,
+        "fallback_name": "qwen4",
+        "misses": 0,
+    }
+    col._discovered["http://127.0.0.1:8005"] = {
+        "id": "sglang:8005:http://127.0.0.1:8005",
+        "backend": "sglang",
+        "url": "http://127.0.0.1:8005",
+        "port": 8005,
+        "fallback_name": "ds",
+        "misses": 0,
+    }
+    now = {"t": 1000.0}
+    monkeypatch.setattr(server.time, "monotonic", lambda: now["t"])
+    vllm_samples = [
+        'vllm:prompt_tokens_total{model_name="qwen4"} 100\n'
+        'vllm:generation_tokens_total{model_name="qwen4"} 10\n'
+        'vllm:time_to_first_token_seconds_bucket{le="0.5",model_name="qwen4"} 10\n'
+        'vllm:time_to_first_token_seconds_bucket{le="+Inf",model_name="qwen4"} 10\n',
+        'vllm:prompt_tokens_total{model_name="qwen4"} 200\n'
+        'vllm:generation_tokens_total{model_name="qwen4"} 20\n'
+        'vllm:time_to_first_token_seconds_bucket{le="0.5",model_name="qwen4"} 20\n'
+        'vllm:time_to_first_token_seconds_bucket{le="+Inf",model_name="qwen4"} 20\n',
+    ]
+    sg_text = (
+        'sglang:num_running_reqs{model_name="ds"} 1\n'
+        'sglang:prompt_tokens_total{model_name="ds"} 100\n'
+        'sglang:generation_tokens_total{model_name="ds"} 50\n'
+        'sglang:cache_hit_rate{model_name="ds"} 0.72\n'
+    )
+    step = {"i": 0}
+
+    def fake_scrape(_op, _u, backend):
+        if backend == "sglang":
+            return server.parse_sglang_text(sg_text)
+        return server.parse_vllm_text(vllm_samples[step["i"]])
+
+    monkeypatch.setattr(server, "scrape_known_endpoint", fake_scrape)
+
+    # t=1000: baseline only -> no rolling delta yet
+    snap0 = col.sample_once()
+    e_sg = next(e for e in snap0["engines"] if e["backend"] == "sglang")
+    assert e_sg["has_prefix_hit_pct"] is True
+    assert e_sg["prefix_hit_pct"] == 72.0
+
+    # t=1005: 10 new requests arrive -> rolling TTFT populated
+    now["t"] = 1005.0
+    step["i"] = 1
+    snap1 = col.sample_once()
+    e_v1 = next(e for e in snap1["engines"] if e["backend"] == "vllm")
+    assert e_v1["ttft_p50_ms"] is not None
+
+    # t=1310 (>300s later) with no new requests -> rolling TTFT expires to None
+    now["t"] = 1310.0
+    snap2 = col.sample_once()
+    e_v2 = next(e for e in snap2["engines"] if e["backend"] == "vllm")
+    assert e_v2["ttft_p50_ms"] is None
+    col.close()
+
+
+def test_openai_running_zero_and_native_upgrade(monkeypatch, tmp_path) -> None:
+    col = server.TelemetryCollector(usage_db_path=tmp_path / "upg.db")
+    monkeypatch.setattr(server, "scan_local_listening_urls", lambda _p: ["http://127.0.0.1:8009"])
+    monkeypatch.setattr(server, "EXTRA_URLS", [])
+
+    # First discovery: only /v1/models is available -> classified as openai with running=0
+    oa_body = json.dumps({"object": "list", "data": [{"id": "whisper-v3"}, {"id": "kokoro"}]}).encode("utf-8")
+    monkeypatch.setattr(server, "_probe_native_telemetry", lambda _op, _u: None)
+    monkeypatch.setattr(server, "_http_get_ex", lambda *_a, **_kw: (200, "application/json", oa_body))
+    now = {"t": 100.0}
+    monkeypatch.setattr(server.time, "monotonic", lambda: now["t"])
+
+    snap1 = col.sample_once()
+    assert len(snap1["engines"]) == 1
+    assert snap1["engines"][0]["backend"] == "openai"
+    assert snap1["engines"][0]["running"] == 0
+    assert snap1["engines"][0]["state"] == "Loaded"
+
+    # 35s later: native vLLM /metrics becomes available -> upgrades automatically
+    now["t"] = 135.0
+    vllm_parsed = server.parse_vllm_text(
+        'vllm:prompt_tokens_total{model_name="qwen3-asr"} 10\n'
+        'vllm:generation_tokens_total{model_name="qwen3-asr"} 5\n'
+    )
+    assert vllm_parsed is not None
+    monkeypatch.setattr(server, "_probe_native_telemetry", lambda _op, _u: ("vllm", vllm_parsed))
+    snap2 = col.sample_once()
+    assert snap2["engines"][0]["backend"] == "vllm"
+    assert snap2["engines"][0]["supports_tps"] is True
+    col.close()
+
+
+def test_nvml_single_device_failure_preserves_healthy_gpu(monkeypatch) -> None:
+    class FakeUtil:
+        gpu = 77
+
+    class FakeMem:
+        used = 12 * 1024 ** 3
+        total = 24 * 1024 ** 3
+
+    class FakeNvml:
+        NVML_TEMPERATURE_GPU = 0
+        NVML_CLOCK_SM = 0
+
+        @staticmethod
+        def nvmlDeviceGetUtilizationRates(h):
+            if h == "bad":
+                raise RuntimeError("NVML_ERROR_GPU_IS_LOST")
+            return FakeUtil()
+
+        @staticmethod
+        def nvmlDeviceGetMemoryInfo(_h):
+            return FakeMem()
+
+        @staticmethod
+        def nvmlDeviceGetTemperature(_h, _t):
+            return 64
+
+        @staticmethod
+        def nvmlDeviceGetPowerUsage(_h):
+            return 150000
+
+        @staticmethod
+        def nvmlDeviceGetEnforcedPowerLimit(_h):
+            return 450000
+
+        @staticmethod
+        def nvmlDeviceGetClockInfo(_h, _c):
+            return 2500
+
+        @staticmethod
+        def nvmlDeviceGetComputeRunningProcesses(_h):
+            return []
+
+    monkeypatch.setattr(server, "pynvml", FakeNvml)
+    reader = server.NvmlReader.__new__(server.NvmlReader)
+    reader._initialized = True
+    reader._handles = [(0, "ok", "RTX 4090"), (1, "bad", "RTX 4090")]
+    reader._name = "2× RTX 4090"
+    reader._next_retry_mono = 0.0
+    reader._backoff_s = 1.0
+
+    out = reader.read()
+    assert out["available"] is True
+    assert out["gpu_count"] == 1
+    assert out["util_pct"] == 77.0
+    assert out["vram_used_gib"] == 12.0
+
+
+def test_sample_once_interrupts_immediately_on_stop_evt(monkeypatch, tmp_path) -> None:
+    import threading
+
+    col = server.TelemetryCollector(usage_db_path=tmp_path / "stop.db")
+    monkeypatch.setattr(col, "_discover_if_due", lambda _now, **_kw: {})
+    col._discovered["http://127.0.0.1:8001"] = {
+        "id": "vllm:8001:http://127.0.0.1:8001",
+        "backend": "vllm",
+        "url": "http://127.0.0.1:8001",
+        "port": 8001,
+        "fallback_name": "qwen4",
+        "misses": 0,
+    }
+    called = {"n": 0}
+
+    def fake_scrape(*_a, **_kw):
+        called["n"] += 1
+        return None
+
+    monkeypatch.setattr(server, "scrape_known_endpoint", fake_scrape)
+    stop_evt = threading.Event()
+    stop_evt.set()
+    col.sample_once(stop_evt=stop_evt)
+    assert called["n"] == 0
+    col.close()

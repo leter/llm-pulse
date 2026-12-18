@@ -86,7 +86,7 @@ docker run -d --name llm-pulse \
 
 ## 常用配置
 
-支持命令行参数（`llm-pulse serve --help`）或环境变量：
+常用网络项（`--bind`、`--port`、`--allow-cidr`、`--extra-url`）支持命令行参数（`llm-pulse serve --help`），下表全部配置均支持通过环境变量指定：
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |

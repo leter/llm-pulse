@@ -766,7 +766,8 @@ def scrape_openai_models(opener: urllib.request.OpenerDirector, url: str) -> dic
     return {
         "backend": "openai",
         "model_name": label,
-        "running": len(names),
+        "running": 0,
+        "loaded_models": len(names),
         "waiting": 0,
         "kv_ratio": 0.0,
         "prompt_total": 0.0,
@@ -784,13 +785,9 @@ def scrape_openai_models(opener: urllib.request.OpenerDirector, url: str) -> dic
     }
 
 
-def probe_endpoint(opener: urllib.request.OpenerDirector, url: str) -> tuple[str, dict[str, Any]] | str | None:
-    """Identify whether a local/remote URL hosts a supported LLM or OpenAI-compatible server.
-
-    Returns (backend, parsed), 'auth_rejected' on 401/403 (to cache longer), or None.
-    """
+def _probe_native_telemetry(opener: urllib.request.OpenerDirector, url: str) -> tuple[str, dict[str, Any]] | str | None:
+    """Check native telemetry endpoints (/metrics, Strata, Ollama) without OpenAI fallback."""
     res = _http_get_ex(opener, f"{url}/metrics", accept="text/plain", timeout=0.35)
-    # Non-HTTP binary socket (e.g. ZMQ/TLS/database) timed out or refused: don't probe further paths
     if res is None or res == "timeout":
         return None
     if isinstance(res, tuple) and res[0] in (401, 403):
@@ -818,6 +815,17 @@ def probe_endpoint(opener: urllib.request.OpenerDirector, url: str) -> tuple[str
                     return "ollama", ol
         except Exception:
             pass
+    return None
+
+
+def probe_endpoint(opener: urllib.request.OpenerDirector, url: str) -> tuple[str, dict[str, Any]] | str | None:
+    """Identify whether a local/remote URL hosts a supported LLM or OpenAI-compatible server.
+
+    Returns (backend, parsed), 'auth_rejected' on 401/403 (to cache longer), or None.
+    """
+    native = _probe_native_telemetry(opener, url)
+    if native is not None:
+        return native
 
     oa = scrape_openai_models(opener, url)
     if oa == "auth_rejected":
@@ -989,24 +997,24 @@ class NvmlReader:
             return self._unavailable()
 
         gpus: list[dict[str, Any]] = []
-        fatal_err = False
-
-        def _try(fn: Any, *args: Any, critical: bool = False) -> Any:
-            nonlocal fatal_err
-            try:
-                return fn(*args)
-            except Exception as e:
-                if critical or "GPU_IS_LOST" in str(e) or "UNINITIALIZED" in str(e):
-                    fatal_err = True
-                return None
+        any_failed = False
 
         for idx, h, gname in self._handles:
+            dev_fatal = False
+
+            def _try(fn: Any, *args: Any, critical: bool = False) -> Any:
+                nonlocal dev_fatal
+                try:
+                    return fn(*args)
+                except Exception as e:
+                    if critical or "GPU_IS_LOST" in str(e) or "UNINITIALIZED" in str(e):
+                        dev_fatal = True
+                    return None
+
             util = _try(pynvml.nvmlDeviceGetUtilizationRates, h, critical=True)
-            if fatal_err:
-                self._handles = []
-                self._next_retry_mono = time.monotonic() + self._backoff_s
-                self._backoff_s = min(30.0, self._backoff_s * 2.0)
-                return self._unavailable()
+            if dev_fatal:
+                any_failed = True
+                continue
 
             mem_info = _try(pynvml.nvmlDeviceGetMemoryInfo, h)
             is_unified = mem_info is None
@@ -1049,6 +1057,12 @@ class NvmlReader:
                     "compute_procs": compute_procs,
                 }
             )
+
+        if any_failed and not gpus:
+            self._handles = []
+            self._next_retry_mono = time.monotonic() + self._backoff_s
+            self._backoff_s = min(30.0, self._backoff_s * 2.0)
+            return self._unavailable()
 
         if len(gpus) == 1:
             g0 = gpus[0]
@@ -1467,11 +1481,18 @@ def _format_usage_csv(res: dict[str, Any], view: str = "models") -> bytes:
     return buf.getvalue().encode("utf-8-sig")
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        return None
+
+
 class AlertManager:
     """Lightweight sustained threshold & engine-drop alert evaluator with optional webhook."""
 
     def __init__(self, webhook_url: str | None = None) -> None:
         self._webhook_url = webhook_url
+        self._webhook_sem = threading.BoundedSemaphore(2)
+        self._webhook_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
         self._since: dict[str, float] = {}
         self._since_wall: dict[str, float] = {}
         self._transient: dict[str, dict[str, Any]] = {}
@@ -1482,6 +1503,8 @@ class AlertManager:
             return
         last = self._last_webhook.get(key, 0.0)
         if last > 0 and (now_mono - last) < WEBHOOK_COOLDOWN_S:
+            return
+        if not self._webhook_sem.acquire(blocking=False):
             return
         self._last_webhook[key] = now_mono
         url = self._webhook_url
@@ -1498,12 +1521,17 @@ class AlertManager:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=3.0):
+                with self._webhook_opener.open(req, timeout=3.0):
                     pass
             except Exception:
                 pass
+            finally:
+                self._webhook_sem.release()
 
-        threading.Thread(target=_post, daemon=True).start()
+        try:
+            threading.Thread(target=_post, daemon=True).start()
+        except Exception:
+            self._webhook_sem.release()
 
     def notify_engine_offline(self, url: str, model_name: str, now_mono: float, now_wall: float, host: str) -> None:
         key = f"offline:{url}"
@@ -1643,9 +1671,11 @@ class TelemetryCollector:
         res["period"] = period or "today"
         return res
 
-    def _discover_if_due(self, now_mono: float) -> dict[str, dict[str, Any]]:
+    def _discover_if_due(self, now_mono: float, stop_evt: threading.Event | None = None) -> dict[str, dict[str, Any]]:
         """Discover newly opened local listening LLM endpoints + configured extras."""
         if self._last_discovery_mono > 0 and (now_mono - self._last_discovery_mono) < DISCOVERY_INTERVAL:
+            return {}
+        if stop_evt is not None and stop_evt.is_set():
             return {}
         self._last_discovery_mono = now_mono
 
@@ -1681,7 +1711,48 @@ class TelemetryCollector:
         self._last_listening_set = current_set
         fresh_samples: dict[str, dict[str, Any]] = {}
 
+        # Periodically check if generic OpenAI-classified endpoints now expose native telemetry
+        for url, meta in list(self._discovered.items()):
+            if stop_evt is not None and stop_evt.is_set():
+                return fresh_samples
+            if meta["backend"] != "openai":
+                continue
+            if (now_mono - meta.get("last_upgrade_mono", 0.0)) < 30.0:
+                continue
+            meta["last_upgrade_mono"] = now_mono
+            try:
+                upgraded = _probe_native_telemetry(self._opener, url)
+            except Exception:
+                upgraded = None
+            if isinstance(upgraded, tuple):
+                new_backend, parsed = upgraded
+                old_eid = meta["id"]
+                self._prev_engine.pop(old_eid, None)
+                self._engine_hist.pop(old_eid, None)
+                self._ttft_hist.pop(old_eid, None)
+                port = meta["port"]
+                fallback_name = parsed.get("model_name") or meta["fallback_name"]
+                self._discovered[url] = {
+                    "id": f"{new_backend}:{port}:{url}",
+                    "backend": new_backend,
+                    "url": url,
+                    "port": port,
+                    "fallback_name": fallback_name,
+                    "misses": 0,
+                    "last_known_persist_mono": now_mono,
+                }
+                self._known_engines[url] = {
+                    "url": url,
+                    "backend": new_backend,
+                    "model_name": fallback_name,
+                    "last_seen_ts": now_wall,
+                }
+                self._usage.upsert_known_engine(url, new_backend, fallback_name, now_wall)
+                fresh_samples[url] = parsed
+
         for url in sorted(current_set):
+            if stop_evt is not None and stop_evt.is_set():
+                break
             if url in self._discovered or url in self._neg_cache:
                 continue
             if len(self._discovered) >= MAX_DISCOVERED_ENGINES:
@@ -1710,6 +1781,8 @@ class TelemetryCollector:
                 "port": port,
                 "fallback_name": fallback_name,
                 "misses": 0,
+                "last_known_persist_mono": now_mono,
+                "last_upgrade_mono": now_mono,
             }
             self._known_engines[url] = {
                 "url": url,
@@ -1763,7 +1836,7 @@ class TelemetryCollector:
             }
         )
 
-    def sample_once(self) -> dict[str, Any]:
+    def sample_once(self, stop_evt: threading.Event | None = None) -> dict[str, Any]:
         sys_mono = time.monotonic()
         now_wall = time.time()
         sys_dt = max(0.1, sys_mono - self._prev_sys_mono)
@@ -1809,7 +1882,7 @@ class TelemetryCollector:
         self._hist["disk_total"].append(round(disk_read_mibs + disk_write_mibs, 2))
 
         # Run periodic auto-discovery
-        fresh_from_probe = self._discover_if_due(sys_mono)
+        fresh_from_probe = self._discover_if_due(sys_mono, stop_evt=stop_evt)
 
         engines: list[dict[str, Any]] = []
         total_gen_tps = 0.0
@@ -1819,6 +1892,8 @@ class TelemetryCollector:
         ordered_targets = sorted(self._discovered.values(), key=lambda x: (x["port"], x["url"]))
 
         for meta in ordered_targets:
+            if stop_evt is not None and stop_evt.is_set():
+                break
             url = meta["url"]
             eid = meta["id"]
             backend = meta["backend"]
@@ -1861,6 +1936,7 @@ class TelemetryCollector:
             model_name = raw.get("model_name") or meta["fallback_name"]
             if raw.get("model_name") and raw["model_name"] != meta["fallback_name"]:
                 meta["fallback_name"] = raw["model_name"]
+                meta["last_known_persist_mono"] = scrape_mono
                 self._known_engines[url] = {
                     "url": url,
                     "backend": backend,
@@ -1870,6 +1946,9 @@ class TelemetryCollector:
                 self._usage.upsert_known_engine(url, backend, model_name, scrape_wall)
             elif url in self._known_engines:
                 self._known_engines[url]["last_seen_ts"] = scrape_wall
+                if (scrape_mono - meta.get("last_known_persist_mono", 0.0)) >= 3600.0:
+                    meta["last_known_persist_mono"] = scrape_mono
+                    self._usage.upsert_known_engine(url, backend, model_name, scrape_wall)
 
             running = int(raw.get("running", 0))
             waiting = int(raw.get("waiting", 0))
@@ -1980,7 +2059,8 @@ class TelemetryCollector:
             eh["kv_pct"].append(kv_pct)
 
             if not supports_tps:
-                state = "Loaded" if running > 0 else "Idle"
+                loaded_models = int(raw.get("loaded_models") or 0)
+                state = "Loaded" if (running > 0 or loaded_models > 0) else "Idle"
             elif gen_tps > 0.0 or (running > 0 and d_compute_prompt == 0 and d_prompt == 0):
                 state = "Generating"
             elif prefill_tps > 0.0 or prompt_tps > 0.0 or running > 0:
@@ -2023,6 +2103,7 @@ class TelemetryCollector:
                     if (scrape_mono - burst["last_active_mono"]) >= 1.5:
                         self._finalize_burst(eid, "Done")
 
+            has_prefix_hit_pct = bool(pfx_q > 0 or raw.get("direct_prefix_hit_pct") is not None)
             if raw.get("direct_prefix_hit_pct") is not None:
                 prefix_hit_pct = round(float(raw["direct_prefix_hit_pct"]), 1)
             else:
@@ -2035,18 +2116,21 @@ class TelemetryCollector:
             ttft_p95_ms: int | None = None
             ttft_buckets = raw.get("ttft_buckets")
             if isinstance(ttft_buckets, dict) and ttft_buckets:
-                th = self._ttft_hist.setdefault(eid, deque(maxlen=360))
-                th.append((scrape_mono, ttft_buckets))
+                th = self._ttft_hist.setdefault(eid, deque())
+                if len(th) >= 2 and (scrape_mono - th[-2][0]) < 1.0:
+                    th[-1] = (scrape_mono, ttft_buckets)
+                else:
+                    th.append((scrape_mono, ttft_buckets))
                 while len(th) > 1 and (scrape_mono - th[0][0]) > TTFT_WINDOW_S:
                     th.popleft()
                 diff_b = _diff_histogram(ttft_buckets, th[0][1]) if len(th) > 1 else {}
-                active_b = diff_b if (diff_b.get(math.inf, 0.0) > 0.0) else ttft_buckets
-                q50 = _histogram_quantile(active_b, 0.50)
-                q95 = _histogram_quantile(active_b, 0.95)
-                if q50 is not None:
-                    ttft_p50_ms = int(round(q50 * 1000.0))
-                if q95 is not None:
-                    ttft_p95_ms = int(round(q95 * 1000.0))
+                if diff_b.get(math.inf, 0.0) > 0.0:
+                    q50 = _histogram_quantile(diff_b, 0.50)
+                    q95 = _histogram_quantile(diff_b, 0.95)
+                    if q50 is not None:
+                        ttft_p50_ms = int(round(q50 * 1000.0))
+                    if q95 is not None:
+                        ttft_p95_ms = int(round(q95 * 1000.0))
 
             engines.append(
                 {
@@ -2066,6 +2150,7 @@ class TelemetryCollector:
                     "prefix_queries": int(round(pfx_q)),
                     "prefix_hits": int(round(pfx_h)),
                     "prefix_hit_pct": prefix_hit_pct,
+                    "has_prefix_hit_pct": has_prefix_hit_pct,
                     "spec_active": spec_active,
                     "spec_accept_pct": spec_accept_pct,
                     "spec_per_draft": spec_per_draft,
@@ -2387,12 +2472,14 @@ def _poll_loop(collector: TelemetryCollector, stop_evt: threading.Event) -> None
     while not stop_evt.is_set():
         next_deadline += POLL_INTERVAL
         try:
-            collector.sample_once()
+            collector.sample_once(stop_evt=stop_evt)
         except Exception as exc:
             now = time.monotonic()
             if now - last_err_log > 30.0:
                 print(f"[gb10-monitor] poll error: {exc}", file=sys.stderr, flush=True)
                 last_err_log = now
+        if stop_evt.is_set():
+            break
         sleep_s = next_deadline - time.monotonic()
         if sleep_s < 0:
             next_deadline = time.monotonic()
@@ -2442,9 +2529,12 @@ def run_server(
         pass
     finally:
         stop_evt.set()
-        worker.join(timeout=3.0)
+        worker.join(timeout=15.0)
         srv.server_close()
-        collector.close()
+        if not worker.is_alive():
+            collector.close()
+        else:
+            collector._usage.flush(force=True)
         if prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)
 

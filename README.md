@@ -88,7 +88,7 @@ docker run -d --name llm-pulse \
 
 ## Configuration
 
-All settings can be passed via CLI flags (`llm-pulse serve --help`) or environment variables:
+Core network options (`--bind`, `--port`, `--allow-cidr`, `--extra-url`) can be passed via CLI flags (`llm-pulse serve --help`); all settings below can be configured via environment variables:
 
 | Env Var | Default | Description |
 | --- | --- | --- |

@@ -105,6 +105,7 @@ COPY = {
         "cache_kv": "KV {pct:.1f}%",
         "cache_spec": "投机 {m:.2f}x ({p:.0f}%)",
         "cache_pfx": "命中 {h}/{q}",
+        "cache_gauge": "实时命中率",
         "cpu_sub": "{c} 核 · {h}",
         "disk_sub": "写入 {w:.1f} MiB/s",
         "bar_kv": "KV 缓存",
@@ -120,7 +121,8 @@ COPY = {
         "cols_bursts": ("时间", "模型", "状态", "输入", "输出", "速度", "耗时"),
         "cols_engines": ("模型", "状态", "速度", "输入", "输出", "KV"),
         "cols_usage": ("模型", "输入", "缓存", "输出", "总计"),
-        "cols_daily": ("日期", "趋势", "输入", "输出", "总计"),
+        "cols_daily": ("日期", "趋势", "输入", "缓存", "输出", "总计"),
+        "cols_daily_compact": ("日期", "趋势", "输入", "输出", "总计"),
         "standby": "待机",
         "usage_title": "Token 累计  ",
         "periods": {"today": "今日", "yesterday": "昨日", "7d": "7天", "30d": "30天", "all": "全部"},
@@ -168,6 +170,7 @@ COPY = {
         "cache_kv": "KV {pct:.1f}%",
         "cache_spec": "spec {m:.2f}x ({p:.0f}%)",
         "cache_pfx": "hit {h}/{q}",
+        "cache_gauge": "live hit rate",
         "cpu_sub": "{c} cores · {h}",
         "disk_sub": "write {w:.1f} MiB/s",
         "bar_kv": "KV Cache",
@@ -183,7 +186,8 @@ COPY = {
         "cols_bursts": ("TIME", "MODEL", "ST", "IN", "OUT", "TOK/S", "DUR"),
         "cols_engines": ("MODEL", "STATE", "TOK/S", "IN", "OUT", "KV"),
         "cols_usage": ("MODEL", "PROMPT", "CACHED", "OUTPUT", "TOTAL"),
-        "cols_daily": ("DATE", "TREND", "PROMPT", "OUTPUT", "TOTAL"),
+        "cols_daily": ("DATE", "TREND", "PROMPT", "CACHED", "OUTPUT", "TOTAL"),
+        "cols_daily_compact": ("DATE", "TREND", "PROMPT", "OUTPUT", "TOTAL"),
         "standby": "standby",
         "usage_title": "Token usage  ",
         "periods": {"today": "Today", "yesterday": "Yest", "7d": "7D", "30d": "30D", "all": "All"},
@@ -461,7 +465,11 @@ def build_view(
 
     state = eng["state"] if eng else "Offline"
     st_label = c["states"].get(state, state)
+    alerts = data.get("alerts") or []
     right_h = Text()
+    if compact_h and alerts:
+        is_crit_h = any(a.get("level") == "crit" for a in alerts)
+        right_h.append(f"▲{len(alerts)} ", style=f"bold {RED if is_crit_h else AMBER}")
     if paused:
         right_h.append(f"● {c['paused']}   ", style=AMBER)
         right_h.append(c["badge_paused"], style=f"bold {AMBER}")
@@ -566,9 +574,14 @@ def build_view(
     gpu_big = f"{gpu_util}%" if gpu_avail else "--"
     gpu_color = GREEN if gpu_util >= 90 else TEXT
 
-    compute_gib = mem.get("compute_gib")
-    compute_total_gib = mem.get("compute_total_gib") or mem.get("total_gib", 0.0)
-    compute_pct = mem.get("compute_pct")
+    if not is_unified and gpu.get("vram_used_gib") is not None and gpu.get("vram_total_gib"):
+        compute_gib = float(gpu["vram_used_gib"])
+        compute_total_gib = float(gpu["vram_total_gib"])
+        compute_pct = round(compute_gib / compute_total_gib * 100.0, 1) if compute_total_gib > 0 else 0.0
+    else:
+        compute_gib = mem.get("compute_gib")
+        compute_total_gib = mem.get("compute_total_gib") or mem.get("total_gib", 0.0)
+        compute_pct = mem.get("compute_pct")
     ram_pct = float(mem.get("pct", 0.0))
 
     if not is_unified and compute_gib is not None and compute_pct is not None:
@@ -639,18 +652,21 @@ def build_view(
     temp_color = RED if (temp is not None and temp >= 80) else AMBER
 
     if eng:
-        has_pfx = eng.get("prefix_queries", 0) > 0
+        has_pfx = bool(eng.get("has_prefix_hit_pct")) or eng.get("prefix_queries", 0) > 0
         cache_val = (
             c["cache_hit"].format(pct=eng["prefix_hit_pct"])
             if has_pfx
             else c["cache_kv"].format(pct=kv_pct)
         )
         cache_gauge_pct = float(eng["prefix_hit_pct"]) if has_pfx else kv_pct
-        cache_sub = (
-            c["cache_spec"].format(m=eng["spec_per_draft"], p=eng["spec_accept_pct"])
-            if eng.get("spec_active")
-            else c["cache_pfx"].format(h=fmt_num(eng.get("prefix_hits")), q=fmt_num(eng.get("prefix_queries")))
-        )
+        if eng.get("spec_active"):
+            cache_sub = c["cache_spec"].format(m=eng["spec_per_draft"], p=eng["spec_accept_pct"])
+        elif eng.get("prefix_queries", 0) > 0:
+            cache_sub = c["cache_pfx"].format(h=fmt_num(eng.get("prefix_hits")), q=fmt_num(eng.get("prefix_queries")))
+        elif has_pfx:
+            cache_sub = c["cache_gauge"]
+        else:
+            cache_sub = c["cache_pfx"].format(h=0, q=0)
     else:
         cache_val, cache_sub, cache_gauge_pct = "--", c["no_engine"], 0.0
 
@@ -798,33 +814,36 @@ def build_view(
     recent = data.get("recent_bursts") or []
     max_rows = 6 if spacious else (3 if compact_h else 4)
     if table_mode == "daily":
+        show_cached = term_w >= 100
         dtbl = Table(box=None, padding=(0, 1), expand=True, show_edge=False)
-        justs = ("left", "left", "right", "right", "right")
-        for col, just in zip(c["cols_daily"], justs):
+        cols = c["cols_daily"] if show_cached else c["cols_daily_compact"]
+        justs = ("left", "left", "right", "right", "right", "right") if show_cached else ("left", "left", "right", "right", "right")
+        for col, just in zip(cols, justs):
             dtbl.add_column(col, justify=just, style=TEXT, header_style=DIM, no_wrap=True)
         drows = list(reversed(u_daily[-max_rows:]))
+        trunc_s = f" · {len(drows)}/{len(u_daily)}d" if len(u_daily) > len(drows) else ""
+        title_s = f"{c['tbl_daily']} ({c['periods'].get(period, period)}{trunc_s})"
         if drows:
             max_tot = max(1, *(int(r.get("total") or 0) for r in drows))
             for r in drows:
                 tot = int(r.get("total") or 0)
                 filled = max(1, int(round(tot / max_tot * 10))) if tot > 0 else 0
                 bar = Text("▮" * filled + "▯" * (10 - filled), style=GREEN)
-                dtbl.add_row(
+                row_cells: list[Any] = [
                     Text(clean(r.get("day"), 10), style=TEXT),
                     bar,
                     Text(fmt_num(r.get("prompt")), style=TEXT),
+                ]
+                if show_cached:
+                    row_cells.append(Text(fmt_num(r.get("cached")), style=MUTED))
+                row_cells.extend([
                     Text(fmt_num(r.get("output")), style=GREEN),
                     Text(fmt_num(tot), style=f"bold {TEXT}"),
-                )
-            right_panel = Group(
-                Text(f"{c['tbl_daily']} ({c['periods'].get(period, period)})", style=f"bold {GREEN}"),
-                dtbl,
-            )
+                ])
+                dtbl.add_row(*row_cells)
+            right_panel = Group(Text(title_s, style=f"bold {GREEN}"), dtbl)
         else:
-            right_panel = Group(
-                Text(f"{c['tbl_daily']} ({c['periods'].get(period, period)})", style=f"bold {GREEN}"),
-                Text(c["tbl_usage_empty"], style=MUTED),
-            )
+            right_panel = Group(Text(title_s, style=f"bold {GREEN}"), Text(c["tbl_usage_empty"], style=MUTED))
     elif table_mode == "models":
         utbl = Table(box=None, padding=(0, 1), expand=True, show_edge=False)
         justs = ("left", "right", "right", "right", "right")
