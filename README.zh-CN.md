@@ -97,12 +97,17 @@ docker run -d --name llm-pulse \
 | `LLM_PULSE_DATA_DIR` | `~/.local/share/llm-pulse` | 持久化 Token SQLite 账本目录（`usage.db`） |
 | `LLM_PULSE_POLL_INTERVAL` | `1.0` | 指标采集间隔（秒） |
 | `LLM_PULSE_DISCOVERY_INTERVAL` | `5.0` | 本机端口自动发现间隔（秒） |
+| `LLM_PULSE_ALERT_TEMP_C` | `83` | GPU 温度持续（10s）告警阈值（°C） |
+| `LLM_PULSE_ALERT_KV_PCT` | `90` | KV 缓存持续（10s）饱和告警阈值（%） |
+| `LLM_PULSE_ALERT_MEM_PCT` | `95` | 内存持续（10s）高压告警阈值（%） |
+| `LLM_PULSE_WEBHOOK_URL` | *(空)* | 可选 HTTP(S) Webhook 告警推送地址（支持温度/显存/引擎掉线） |
 
 ## 快捷键（网页 & 终端通用）
 
 - `1–9`：切换监控模型
+- `G`：切换 GPU（多卡主机）
 - `T`：切换 Token 统计周期（`今日 / 昨日 / 7天 / 30天 / 全部`）
-- `M`：切换右下表格（实时推理 / 按模型统计）
+- `M`：切换右下表格（`实时推理 / 按模型统计 / 按天趋势`）
 - `Space`：暂停 / 继续刷新
 - `r`：立即刷新
 - `L`：切换中 / 英文

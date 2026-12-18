@@ -17,6 +17,8 @@ and discrete NVIDIA GPUs (RTX / A100 / H100) as well as CPU-only hosts.
 from __future__ import annotations
 
 import atexit
+import csv
+import io
 import ipaddress
 import json
 import math
@@ -128,6 +130,26 @@ ALLOWED_FONTS = {
 }
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 USAGE_FLUSH_INTERVAL_S = 10.0
+STANDBY_TTL_S = 7 * 86400.0
+TTFT_WINDOW_S = 300.0
+ALERT_TEMP_C = _parse_float_env("LLM_PULSE_ALERT_TEMP_C", "MONITOR_ALERT_TEMP_C", 83.0, 40.0, 120.0)
+ALERT_KV_PCT = _parse_float_env("LLM_PULSE_ALERT_KV_PCT", "MONITOR_ALERT_KV_PCT", 90.0, 50.0, 100.0)
+ALERT_MEM_PCT = _parse_float_env("LLM_PULSE_ALERT_MEM_PCT", "MONITOR_ALERT_MEM_PCT", 95.0, 50.0, 100.0)
+ALERT_SUSTAIN_S = 10.0
+WEBHOOK_COOLDOWN_S = 300.0
+
+
+def _parse_webhook_url() -> str | None:
+    raw = os.environ.get("LLM_PULSE_WEBHOOK_URL", os.environ.get("MONITOR_WEBHOOK_URL", "")).strip()
+    if not raw:
+        return None
+    p = urllib.parse.urlsplit(raw)
+    if p.scheme in ("http", "https") and p.hostname:
+        return raw
+    return None
+
+
+WEBHOOK_URL = _parse_webhook_url()
 
 
 def _default_usage_db_path() -> Path:
@@ -330,6 +352,44 @@ def scan_local_listening_urls(exclude_port: int) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _histogram_quantile(buckets: dict[float, float], q: float) -> float | None:
+    """Compute Prometheus-style interpolated quantile from cumulative histogram buckets."""
+    if not buckets:
+        return None
+    total = buckets.get(math.inf)
+    finite = sorted((le, cnt) for le, cnt in buckets.items() if math.isfinite(le))
+    if total is None:
+        total = finite[-1][1] if finite else 0.0
+    if total <= 0.0 or not finite:
+        return None
+    rank = max(0.0, min(1.0, q)) * total
+    prev_le = 0.0
+    prev_cnt = 0.0
+    for le, cnt in finite:
+        if cnt >= rank:
+            bucket_cnt = cnt - prev_cnt
+            if bucket_cnt <= 0.0:
+                return le
+            frac = (rank - prev_cnt) / bucket_cnt
+            return prev_le + (le - prev_le) * max(0.0, min(1.0, frac))
+        prev_le = le
+        prev_cnt = cnt
+    return finite[-1][0]
+
+
+def _diff_histogram(curr: dict[float, float], base: dict[float, float]) -> dict[float, float]:
+    """Subtract baseline histogram from current; returns curr unchanged on counter reset."""
+    if not base:
+        return dict(curr)
+    out: dict[float, float] = {}
+    for k, v in curr.items():
+        bv = base.get(k, 0.0)
+        if v < bv:
+            return dict(curr)
+        out[k] = v - bv
+    return out
+
+
 def parse_vllm_text(text: str) -> dict[str, Any] | None:
     wanted = {
         "vllm:num_requests_running",
@@ -345,9 +405,11 @@ def parse_vllm_text(text: str) -> dict[str, Any] | None:
         "vllm:spec_decode_num_draft_tokens_total",
         "vllm:spec_decode_num_accepted_tokens_total",
         "vllm:request_success_total",
+        "vllm:time_to_first_token_seconds_bucket",
     }
     sums: dict[str, float] = {}
     kv_per_replica: dict[tuple[str, str], float] = {}
+    ttft_buckets: dict[float, float] = {}
     local_compute_prompt: float | None = None
     local_cache_hit_prompt: float | None = None
     finished_ok = 0.0
@@ -382,6 +444,15 @@ def parse_vllm_text(text: str) -> dict[str, Any] | None:
         if name == "vllm:kv_cache_usage_perc":
             rk = (labels.get("model_name", ""), labels.get("engine", "0"))
             kv_per_replica[rk] = min(1.0, val)
+        elif name == "vllm:time_to_first_token_seconds_bucket":
+            le_raw = labels.get("le")
+            if le_raw is not None:
+                try:
+                    le_val = math.inf if le_raw in ("+Inf", "Inf", "+inf", "inf") else float(le_raw)
+                    if le_val >= 0.0 or math.isinf(le_val):
+                        ttft_buckets[le_val] = ttft_buckets.get(le_val, 0.0) + val
+                except ValueError:
+                    pass
         elif name == "vllm:prompt_tokens_by_source_total":
             src = labels.get("source")
             if src == "local_compute":
@@ -422,6 +493,7 @@ def parse_vllm_text(text: str) -> dict[str, Any] | None:
         "spec_accepted": sums.get("vllm:spec_decode_num_accepted_tokens_total", 0.0),
         "finished_ok": finished_ok,
         "finished_other": finished_other,
+        "ttft_buckets": ttft_buckets or None,
         "supports_tps": True,
     }
 
@@ -435,10 +507,12 @@ def parse_sglang_text(text: str) -> dict[str, Any] | None:
         "sglang:generation_tokens_total",
         "sglang:cached_tokens_total",
         "sglang:cache_hit_rate",
+        "sglang:time_to_first_token_seconds_bucket",
     }
     sums: dict[str, float] = {}
     kv_vals: list[float] = []
     hit_rates: list[float] = []
+    ttft_buckets: dict[float, float] = {}
     model_names: list[str] = []
     seen: set[str] = set()
 
@@ -468,6 +542,15 @@ def parse_sglang_text(text: str) -> dict[str, Any] | None:
             kv_vals.append(min(1.0, val))
         elif name == "sglang:cache_hit_rate":
             hit_rates.append(min(1.0, val))
+        elif name == "sglang:time_to_first_token_seconds_bucket":
+            le_raw = labels.get("le")
+            if le_raw is not None:
+                try:
+                    le_val = math.inf if le_raw in ("+Inf", "Inf", "+inf", "inf") else float(le_raw)
+                    if le_val >= 0.0 or math.isinf(le_val):
+                        ttft_buckets[le_val] = ttft_buckets.get(le_val, 0.0) + val
+                except ValueError:
+                    pass
         else:
             sums[name] = sums.get(name, 0.0) + val
 
@@ -495,6 +578,7 @@ def parse_sglang_text(text: str) -> dict[str, Any] | None:
         "spec_accepted": 0.0,
         "finished_ok": 0.0,
         "finished_other": 0.0,
+        "ttft_buckets": ttft_buckets or None,
         "supports_tps": True,
     }
 
@@ -654,8 +738,54 @@ def scrape_ollama(opener: urllib.request.OpenerDirector, url: str) -> dict[str, 
     }
 
 
+def scrape_openai_models(opener: urllib.request.OpenerDirector, url: str) -> dict[str, Any] | str | None:
+    """Fallback probe for generic OpenAI-compatible servers (Whisper, Kokoro, LocalAI, LM Studio)."""
+    res = _http_get_ex(opener, f"{url}/v1/models", accept="application/json", timeout=0.4, max_bytes=256 * 1024)
+    if res is None or res == "timeout":
+        return None
+    if isinstance(res, tuple) and res[0] in (401, 403):
+        return "auth_rejected"
+    if not isinstance(res, tuple) or res[0] != 200 or "json" not in res[1].lower():
+        return None
+    try:
+        data = json.loads(res[2].decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("data"), list) or not data["data"]:
+        return None
+    names: list[str] = []
+    for item in data["data"]:
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+            raw_id = item["id"].strip()
+            nm = _clean_label(Path(raw_id).name if "/" in raw_id else raw_id, 40)
+            if nm and nm not in names:
+                names.append(nm)
+    if not names:
+        return None
+    label = names[0] if len(names) == 1 else f"{names[0]} (+{len(names) - 1})"
+    return {
+        "backend": "openai",
+        "model_name": label,
+        "running": len(names),
+        "waiting": 0,
+        "kv_ratio": 0.0,
+        "prompt_total": 0.0,
+        "local_compute_prompt": None,
+        "cached_prompt_total": None,
+        "gen_total": 0.0,
+        "prefix_queries": 0.0,
+        "prefix_hits": 0.0,
+        "spec_drafts": 0.0,
+        "spec_draft_tokens": 0.0,
+        "spec_accepted": 0.0,
+        "finished_ok": 0.0,
+        "finished_other": 0.0,
+        "supports_tps": False,
+    }
+
+
 def probe_endpoint(opener: urllib.request.OpenerDirector, url: str) -> tuple[str, dict[str, Any]] | str | None:
-    """Identify whether a local/remote URL hosts a supported LLM server.
+    """Identify whether a local/remote URL hosts a supported LLM or OpenAI-compatible server.
 
     Returns (backend, parsed), 'auth_rejected' on 401/403 (to cache longer), or None.
     """
@@ -689,6 +819,12 @@ def probe_endpoint(opener: urllib.request.OpenerDirector, url: str) -> tuple[str
         except Exception:
             pass
 
+    oa = scrape_openai_models(opener, url)
+    if oa == "auth_rejected":
+        return "auth_rejected"
+    if isinstance(oa, dict):
+        return "openai", oa
+
     return None
 
 
@@ -709,6 +845,9 @@ def scrape_known_endpoint(
         return scrape_strata(opener, url)
     if backend == "ollama":
         return scrape_ollama(opener, url)
+    if backend == "openai":
+        oa = scrape_openai_models(opener, url)
+        return oa if isinstance(oa, dict) else None
     return None
 
 
@@ -773,36 +912,47 @@ def read_disk_sectors() -> tuple[int, int]:
 
 
 class NvmlReader:
-    """Balanced NVML reader supporting both discrete VRAM GPUs and unified-memory SoCs."""
+    """Balanced NVML reader supporting single/multi-GPU discrete rigs and unified-memory SoCs."""
 
     def __init__(self) -> None:
         self._initialized = False
-        self._handle: Any = None
+        self._handles: list[tuple[int, Any, str]] = []
         self._name = "No NVIDIA GPU"
         self._next_retry_mono = 0.0
         self._backoff_s = 1.0
-        self._ensure_handle()
+        self._ensure_handles()
         atexit.register(self.close)
 
-    def _ensure_handle(self) -> None:
+    def _ensure_handles(self) -> None:
         if pynvml is None:
             return
         now = time.monotonic()
-        if self._handle is not None or now < self._next_retry_mono:
+        if self._handles or now < self._next_retry_mono:
             return
         try:
             if not self._initialized:
                 pynvml.nvmlInit()
                 self._initialized = True
-            self._handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-            raw_name = pynvml.nvmlDeviceGetName(self._handle)
-            self._name = _clean_label(
-                raw_name.decode("utf-8", errors="replace") if isinstance(raw_name, bytes) else str(raw_name),
-                64,
+            count = int(pynvml.nvmlDeviceGetCount())
+            handles: list[tuple[int, Any, str]] = []
+            for idx in range(max(0, count)):
+                h = pynvml.nvmlDeviceGetHandleByIndex(idx)
+                raw_name = pynvml.nvmlDeviceGetName(h)
+                gname = _clean_label(
+                    raw_name.decode("utf-8", errors="replace") if isinstance(raw_name, bytes) else str(raw_name),
+                    64,
+                )
+                handles.append((idx, h, gname))
+            if not handles:
+                raise RuntimeError("No NVIDIA devices found")
+            self._handles = handles
+            names = {n for _, _, n in handles}
+            self._name = handles[0][2] if len(handles) == 1 else (
+                f"{len(handles)}× {handles[0][2]}" if len(names) == 1 else f"{len(handles)} NVIDIA GPUs"
             )
             self._backoff_s = 1.0
         except Exception:
-            self._handle = None
+            self._handles = []
             self._next_retry_mono = now + self._backoff_s
             self._backoff_s = min(30.0, self._backoff_s * 2.0)
 
@@ -813,27 +963,32 @@ class NvmlReader:
             except Exception:
                 pass
             self._initialized = False
-            self._handle = None
+            self._handles = []
+
+    def _unavailable(self) -> dict[str, Any]:
+        return {
+            "name": self._name,
+            "available": False,
+            "is_unified": False,
+            "gpu_count": 0,
+            "gpus": [],
+            "util_pct": 0.0,
+            "temp_c": None,
+            "power_w": None,
+            "power_limit_w": None,
+            "clock_sm_mhz": None,
+            "vram_used_gib": None,
+            "vram_total_gib": None,
+            "compute_mem_gib": None,
+            "compute_procs": 0,
+        }
 
     def read(self) -> dict[str, Any]:
-        self._ensure_handle()
-        if self._handle is None or pynvml is None:
-            return {
-                "name": self._name,
-                "available": False,
-                "is_unified": False,
-                "util_pct": 0.0,
-                "temp_c": None,
-                "power_w": None,
-                "power_limit_w": None,
-                "clock_sm_mhz": None,
-                "vram_used_gib": None,
-                "vram_total_gib": None,
-                "compute_mem_gib": None,
-                "compute_procs": 0,
-            }
+        self._ensure_handles()
+        if not self._handles or pynvml is None:
+            return self._unavailable()
 
-        h = self._handle
+        gpus: list[dict[str, Any]] = []
         fatal_err = False
 
         def _try(fn: Any, *args: Any, critical: bool = False) -> Any:
@@ -845,64 +1000,87 @@ class NvmlReader:
                     fatal_err = True
                 return None
 
-        util = _try(pynvml.nvmlDeviceGetUtilizationRates, h, critical=True)
-        if fatal_err:
-            self._handle = None
-            self._next_retry_mono = time.monotonic() + self._backoff_s
-            self._backoff_s = min(30.0, self._backoff_s * 2.0)
+        for idx, h, gname in self._handles:
+            util = _try(pynvml.nvmlDeviceGetUtilizationRates, h, critical=True)
+            if fatal_err:
+                self._handles = []
+                self._next_retry_mono = time.monotonic() + self._backoff_s
+                self._backoff_s = min(30.0, self._backoff_s * 2.0)
+                return self._unavailable()
+
+            mem_info = _try(pynvml.nvmlDeviceGetMemoryInfo, h)
+            is_unified = mem_info is None
+            vram_used_gib = round(mem_info.used / (1024 ** 3), 2) if mem_info is not None else None
+            vram_total_gib = round(mem_info.total / (1024 ** 3), 2) if mem_info is not None else None
+
+            temp = _try(pynvml.nvmlDeviceGetTemperature, h, pynvml.NVML_TEMPERATURE_GPU)
+            power_mw = _try(pynvml.nvmlDeviceGetPowerUsage, h)
+            limit_mw = _try(pynvml.nvmlDeviceGetEnforcedPowerLimit, h)
+            sm_mhz = _try(pynvml.nvmlDeviceGetClockInfo, h, pynvml.NVML_CLOCK_SM)
+            procs = _try(pynvml.nvmlDeviceGetComputeRunningProcesses, h)
+
+            compute_mem_gib: float | None = None
+            compute_procs = 0
+            if procs is not None:
+                compute_procs = len(procs)
+                known_bytes = [
+                    int(getattr(p, "usedGpuMemory", 0))
+                    for p in procs
+                    if getattr(p, "usedGpuMemory", None) not in (None, 0)
+                ]
+                if compute_procs == 0:
+                    compute_mem_gib = 0.0
+                elif known_bytes:
+                    compute_mem_gib = round(sum(known_bytes) / (1024 ** 3), 2)
+
+            gpus.append(
+                {
+                    "index": idx,
+                    "name": gname,
+                    "is_unified": is_unified,
+                    "util_pct": float(util.gpu) if util is not None else 0.0,
+                    "temp_c": float(temp) if temp is not None else None,
+                    "power_w": round(power_mw / 1000.0, 1) if power_mw is not None else None,
+                    "power_limit_w": round(limit_mw / 1000.0, 0) if limit_mw is not None else None,
+                    "clock_sm_mhz": int(sm_mhz) if sm_mhz is not None else None,
+                    "vram_used_gib": vram_used_gib,
+                    "vram_total_gib": vram_total_gib,
+                    "compute_mem_gib": compute_mem_gib,
+                    "compute_procs": compute_procs,
+                }
+            )
+
+        if len(gpus) == 1:
+            g0 = gpus[0]
             return {
-                "name": self._name,
-                "available": False,
-                "is_unified": False,
-                "util_pct": 0.0,
-                "temp_c": None,
-                "power_w": None,
-                "power_limit_w": None,
-                "clock_sm_mhz": None,
-                "vram_used_gib": None,
-                "vram_total_gib": None,
-                "compute_mem_gib": None,
-                "compute_procs": 0,
+                **g0,
+                "available": True,
+                "gpu_count": 1,
+                "gpus": gpus,
             }
 
-        mem_info = _try(pynvml.nvmlDeviceGetMemoryInfo, h)
-        is_unified = mem_info is None
-        vram_used_gib = round(mem_info.used / (1024 ** 3), 2) if mem_info is not None else None
-        vram_total_gib = round(mem_info.total / (1024 ** 3), 2) if mem_info is not None else None
-
-        temp = _try(pynvml.nvmlDeviceGetTemperature, h, pynvml.NVML_TEMPERATURE_GPU)
-        power_mw = _try(pynvml.nvmlDeviceGetPowerUsage, h)
-        limit_mw = _try(pynvml.nvmlDeviceGetEnforcedPowerLimit, h)
-        sm_mhz = _try(pynvml.nvmlDeviceGetClockInfo, h, pynvml.NVML_CLOCK_SM)
-        procs = _try(pynvml.nvmlDeviceGetComputeRunningProcesses, h)
-
-        compute_mem_gib: float | None = None
-        compute_procs = 0
-        if procs is not None:
-            compute_procs = len(procs)
-            known_bytes = [
-                int(getattr(p, "usedGpuMemory", 0))
-                for p in procs
-                if getattr(p, "usedGpuMemory", None) not in (None, 0)
-            ]
-            if compute_procs == 0:
-                compute_mem_gib = 0.0
-            elif known_bytes:
-                compute_mem_gib = round(sum(known_bytes) / (1024 ** 3), 2)
-
+        temps = [g["temp_c"] for g in gpus if g["temp_c"] is not None]
+        powers = [g["power_w"] for g in gpus if g["power_w"] is not None]
+        limits = [g["power_limit_w"] for g in gpus if g["power_limit_w"] is not None]
+        clocks = [g["clock_sm_mhz"] for g in gpus if g["clock_sm_mhz"] is not None]
+        vram_u = [g["vram_used_gib"] for g in gpus if g["vram_used_gib"] is not None]
+        vram_t = [g["vram_total_gib"] for g in gpus if g["vram_total_gib"] is not None]
+        cmem = [g["compute_mem_gib"] for g in gpus if g["compute_mem_gib"] is not None]
         return {
             "name": self._name,
             "available": True,
-            "is_unified": is_unified,
-            "util_pct": float(util.gpu) if util is not None else 0.0,
-            "temp_c": float(temp) if temp is not None else None,
-            "power_w": round(power_mw / 1000.0, 1) if power_mw is not None else None,
-            "power_limit_w": round(limit_mw / 1000.0, 0) if limit_mw is not None else None,
-            "clock_sm_mhz": int(sm_mhz) if sm_mhz is not None else None,
-            "vram_used_gib": vram_used_gib,
-            "vram_total_gib": vram_total_gib,
-            "compute_mem_gib": compute_mem_gib,
-            "compute_procs": compute_procs,
+            "is_unified": all(g["is_unified"] for g in gpus),
+            "gpu_count": len(gpus),
+            "gpus": gpus,
+            "util_pct": round(sum(g["util_pct"] for g in gpus) / len(gpus), 1),
+            "temp_c": max(temps) if temps else None,
+            "power_w": round(sum(powers), 1) if powers else None,
+            "power_limit_w": round(sum(limits), 0) if limits else None,
+            "clock_sm_mhz": max(clocks) if clocks else None,
+            "vram_used_gib": round(sum(vram_u), 2) if vram_u else None,
+            "vram_total_gib": round(sum(vram_t), 2) if vram_t else None,
+            "compute_mem_gib": round(sum(cmem), 2) if cmem else None,
+            "compute_procs": sum(g["compute_procs"] for g in gpus),
         }
 
 
@@ -951,6 +1129,16 @@ class UsageStore:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_hourly_usage_day ON hourly_usage(day)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS known_engines (
+                    url TEXT PRIMARY KEY,
+                    backend TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    last_seen_ts REAL NOT NULL
+                )
+                """
+            )
             conn.commit()
             self._conn = conn
         except Exception as exc:
@@ -971,7 +1159,67 @@ class UsageStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE known_engines (
+                    url TEXT PRIMARY KEY,
+                    backend TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    last_seen_ts REAL NOT NULL
+                )
+                """
+            )
             self._conn = conn
+
+    def load_known_engines(self, max_age_s: float = STANDBY_TTL_S) -> dict[str, dict[str, Any]]:
+        cutoff = time.time() - max_age_s
+        out: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            if self._conn is None:
+                return out
+            try:
+                cur = self._conn.execute(
+                    "SELECT url, backend, model_name, last_seen_ts FROM known_engines WHERE last_seen_ts >= ?",
+                    (cutoff,),
+                )
+                for url, backend, model_name, ts in cur.fetchall():
+                    out[str(url)] = {
+                        "url": str(url),
+                        "backend": str(backend),
+                        "model_name": str(model_name),
+                        "last_seen_ts": float(ts),
+                    }
+            except Exception:
+                pass
+        return out
+
+    def upsert_known_engine(self, url: str, backend: str, model_name: str, wall_ts: float) -> None:
+        with self._lock:
+            if self._conn is None:
+                return
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO known_engines (url, backend, model_name, last_seen_ts)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(url) DO UPDATE SET
+                        backend = excluded.backend,
+                        model_name = excluded.model_name,
+                        last_seen_ts = excluded.last_seen_ts
+                    """,
+                    (
+                        _clean_label(url, 160),
+                        _clean_label(backend, 24) or "llm",
+                        _clean_label(model_name, 80) or "unknown",
+                        float(wall_ts),
+                    ),
+                )
+                self._conn.commit()
+            except Exception:
+                try:
+                    self._conn.rollback()
+                except Exception:
+                    pass
 
     def record(
         self,
@@ -1156,6 +1404,7 @@ class UsageStore:
         today = date.today()
         out_periods: dict[str, Any] = {}
         by_model: dict[str, list[dict[str, Any]]] = {}
+        daily: dict[str, list[dict[str, Any]]] = {}
         for key in ("today", "yesterday", "7d", "30d", "all"):
             s, e = self.resolve_period(key, today)
             res = self.query_range(s, e)
@@ -1165,11 +1414,183 @@ class UsageStore:
                 "end_day": e,
             }
             by_model[key] = res["by_model"]
+            daily[key] = res["daily"][-30:]
         return {
             "today_day": today.isoformat(),
             "periods": out_periods,
             "by_model": by_model,
+            "daily": daily,
         }
+
+
+def _csv_safe_cell(value: Any) -> str:
+    s = str(value if value is not None else "")
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
+
+
+def _format_usage_csv(res: dict[str, Any], view: str = "models") -> bytes:
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    if view == "daily":
+        w.writerow(["day", "prompt_tokens", "compute_prompt_tokens", "cached_tokens", "output_tokens", "total_tokens"])
+        for row in res.get("daily") or []:
+            w.writerow([
+                _csv_safe_cell(row.get("day")),
+                int(row.get("prompt") or 0),
+                int(row.get("compute") or 0),
+                int(row.get("cached") or 0),
+                int(row.get("output") or 0),
+                int(row.get("total") or 0),
+            ])
+    else:
+        w.writerow(["model", "prompt_tokens", "compute_prompt_tokens", "cached_tokens", "output_tokens", "total_tokens"])
+        for row in res.get("by_model") or []:
+            w.writerow([
+                _csv_safe_cell(row.get("model")),
+                int(row.get("prompt") or 0),
+                int(row.get("compute") or 0),
+                int(row.get("cached") or 0),
+                int(row.get("output") or 0),
+                int(row.get("total") or 0),
+            ])
+    tot = res.get("totals") or {}
+    w.writerow([
+        "TOTAL",
+        int(tot.get("prompt") or 0),
+        int(tot.get("compute") or 0),
+        int(tot.get("cached") or 0),
+        int(tot.get("output") or 0),
+        int(tot.get("total") or 0),
+    ])
+    return buf.getvalue().encode("utf-8-sig")
+
+
+class AlertManager:
+    """Lightweight sustained threshold & engine-drop alert evaluator with optional webhook."""
+
+    def __init__(self, webhook_url: str | None = None) -> None:
+        self._webhook_url = webhook_url
+        self._since: dict[str, float] = {}
+        self._since_wall: dict[str, float] = {}
+        self._transient: dict[str, dict[str, Any]] = {}
+        self._last_webhook: dict[str, float] = {}
+
+    def _fire_webhook(self, key: str, host: str, alert: dict[str, Any], now_mono: float) -> None:
+        if not self._webhook_url:
+            return
+        last = self._last_webhook.get(key, 0.0)
+        if last > 0 and (now_mono - last) < WEBHOOK_COOLDOWN_S:
+            return
+        self._last_webhook[key] = now_mono
+        url = self._webhook_url
+        payload = json.dumps(
+            {"source": "llm-pulse", "host": host, "alert": alert, "ts": round(time.time(), 3)},
+            ensure_ascii=False,
+        ).encode("utf-8")
+
+        def _post() -> None:
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={"Content-Type": "application/json", "User-Agent": "llm-pulse/1.0"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=3.0):
+                    pass
+            except Exception:
+                pass
+
+        threading.Thread(target=_post, daemon=True).start()
+
+    def notify_engine_offline(self, url: str, model_name: str, now_mono: float, now_wall: float, host: str) -> None:
+        key = f"offline:{url}"
+        alert = {
+            "id": key,
+            "code": "engine_offline",
+            "level": "warn",
+            "message_zh": f"引擎已下线：{model_name}（{url}）",
+            "message_en": f"Engine went offline: {model_name} ({url})",
+            "since_ts": round(now_wall, 1),
+            "_expire_mono": now_mono + 60.0,
+        }
+        self._transient[key] = alert
+        self._fire_webhook(key, host, {k: v for k, v in alert.items() if not k.startswith("_")}, now_mono)
+
+    def clear_engine_offline(self, url: str) -> None:
+        self._transient.pop(f"offline:{url}", None)
+
+    def evaluate(
+        self,
+        *,
+        host: str,
+        now_mono: float,
+        now_wall: float,
+        gpu: dict[str, Any],
+        mem_pct: float,
+        engines: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        active_conditions: dict[str, dict[str, Any]] = {}
+
+        temp = gpu.get("temp_c")
+        if temp is not None and float(temp) >= ALERT_TEMP_C:
+            t_int = int(round(float(temp)))
+            active_conditions["gpu_temp"] = {
+                "code": "gpu_temp",
+                "level": "crit" if float(temp) >= ALERT_TEMP_C + 5.0 else "warn",
+                "message_zh": f"GPU 温度过高：{t_int} °C（阈值 {int(round(ALERT_TEMP_C))} °C）",
+                "message_en": f"High GPU temperature: {t_int} °C (threshold {int(round(ALERT_TEMP_C))} °C)",
+            }
+
+        if mem_pct >= ALERT_MEM_PCT:
+            m_int = int(round(mem_pct))
+            active_conditions["mem_pct"] = {
+                "code": "mem_high",
+                "level": "crit" if mem_pct >= 98.0 else "warn",
+                "message_zh": f"内存占用告警：{m_int}%（阈值 {int(round(ALERT_MEM_PCT))}%）",
+                "message_en": f"High memory pressure: {m_int}% (threshold {int(round(ALERT_MEM_PCT))}%)",
+            }
+
+        for e in engines:
+            kv = float(e.get("kv_pct") or 0.0)
+            if kv >= ALERT_KV_PCT:
+                k = f"kv:{e['id']}"
+                active_conditions[k] = {
+                    "code": "kv_high",
+                    "level": "crit" if kv >= 96.0 else "warn",
+                    "message_zh": f"{e['model_name']} KV 缓存达 {kv:.0f}%（排队 {e.get('waiting', 0)}）",
+                    "message_en": f"{e['model_name']} KV cache at {kv:.0f}% (queued {e.get('waiting', 0)})",
+                }
+
+        for key in list(self._since):
+            if key not in active_conditions:
+                self._since.pop(key, None)
+                self._since_wall.pop(key, None)
+
+        alerts: list[dict[str, Any]] = []
+        for key, spec in active_conditions.items():
+            if key not in self._since:
+                self._since[key] = now_mono
+                self._since_wall[key] = now_wall
+            if (now_mono - self._since[key]) >= ALERT_SUSTAIN_S:
+                item = {
+                    "id": key,
+                    **spec,
+                    "since_ts": round(self._since_wall[key], 1),
+                }
+                alerts.append(item)
+                self._fire_webhook(key, host, item, now_mono)
+
+        for key in list(self._transient):
+            tr = self._transient[key]
+            if now_mono >= tr["_expire_mono"]:
+                self._transient.pop(key, None)
+            else:
+                alerts.append({k: v for k, v in tr.items() if not k.startswith("_")})
+
+        return alerts
 
 
 class TelemetryCollector:
@@ -1191,6 +1612,9 @@ class TelemetryCollector:
         self._last_listening_set: set[str] = set()
 
         self._prev_engine: dict[str, dict[str, Any]] = {}
+        self._ttft_hist: dict[str, deque[tuple[float, dict[float, float]]]] = {}
+        self._known_engines: dict[str, dict[str, Any]] = self._usage.load_known_engines(STANDBY_TTL_S)
+        self._alerts = AlertManager(WEBHOOK_URL)
         self._active_burst: dict[str, dict[str, Any]] = {}
         self._recent_bursts: deque[dict[str, Any]] = deque(maxlen=12)
 
@@ -1234,14 +1658,25 @@ class TelemetryCollector:
                 self._neg_cache.pop(stale_url, None)
 
         # Remove discovered local engines whose port stopped listening
+        now_wall = time.time()
+        host_name = _clean_label(os.uname().nodename, 64)
         for url in list(self._discovered):
             if url not in current_set:
-                eid = self._discovered[url]["id"]
+                meta = self._discovered.pop(url)
+                eid = meta["id"]
                 if eid in self._active_burst:
                     self._finalize_burst(eid, "Lost")
-                self._discovered.pop(url, None)
                 self._prev_engine.pop(eid, None)
                 self._engine_hist.pop(eid, None)
+                self._ttft_hist.pop(eid, None)
+                self._known_engines[url] = {
+                    "url": url,
+                    "backend": meta["backend"],
+                    "model_name": meta["fallback_name"],
+                    "last_seen_ts": now_wall,
+                }
+                self._usage.upsert_known_engine(url, meta["backend"], meta["fallback_name"], now_wall)
+                self._alerts.notify_engine_offline(url, meta["fallback_name"], now_mono, now_wall, host_name)
 
         self._last_listening_set = current_set
         fresh_samples: dict[str, dict[str, Any]] = {}
@@ -1276,6 +1711,14 @@ class TelemetryCollector:
                 "fallback_name": fallback_name,
                 "misses": 0,
             }
+            self._known_engines[url] = {
+                "url": url,
+                "backend": backend,
+                "model_name": fallback_name,
+                "last_seen_ts": now_wall,
+            }
+            self._usage.upsert_known_engine(url, backend, fallback_name, now_wall)
+            self._alerts.clear_engine_offline(url)
             fresh_samples[url] = parsed
 
         return fresh_samples
@@ -1401,12 +1844,32 @@ class TelemetryCollector:
                     self._discovered.pop(url, None)
                     self._prev_engine.pop(eid, None)
                     self._engine_hist.pop(eid, None)
+                    self._ttft_hist.pop(eid, None)
+                    self._known_engines[url] = {
+                        "url": url,
+                        "backend": backend,
+                        "model_name": meta["fallback_name"],
+                        "last_seen_ts": scrape_wall,
+                    }
+                    self._usage.upsert_known_engine(url, backend, meta["fallback_name"], scrape_wall)
+                    self._alerts.notify_engine_offline(
+                        url, meta["fallback_name"], scrape_mono, scrape_wall, _clean_label(os.uname().nodename, 64)
+                    )
                 continue
 
             meta["misses"] = 0
             model_name = raw.get("model_name") or meta["fallback_name"]
-            if raw.get("model_name"):
+            if raw.get("model_name") and raw["model_name"] != meta["fallback_name"]:
                 meta["fallback_name"] = raw["model_name"]
+                self._known_engines[url] = {
+                    "url": url,
+                    "backend": backend,
+                    "model_name": model_name,
+                    "last_seen_ts": scrape_wall,
+                }
+                self._usage.upsert_known_engine(url, backend, model_name, scrape_wall)
+            elif url in self._known_engines:
+                self._known_engines[url]["last_seen_ts"] = scrape_wall
 
             running = int(raw.get("running", 0))
             waiting = int(raw.get("waiting", 0))
@@ -1446,6 +1909,7 @@ class TelemetryCollector:
                     if eid in self._active_burst:
                         self._finalize_burst(eid, "Reset")
                     eh = self._reset_engine_hist(eid)
+                    self._ttft_hist.pop(eid, None)
 
             d_prompt = 0.0
             d_compute_prompt = 0.0
@@ -1567,6 +2031,23 @@ class TelemetryCollector:
             spec_accept_pct = round((spec_acc / spec_dtok * 100.0) if spec_dtok > 0 else 0.0, 1)
             spec_per_draft = round((spec_acc / spec_drafts) if spec_drafts > 0 else 0.0, 2)
 
+            ttft_p50_ms: int | None = None
+            ttft_p95_ms: int | None = None
+            ttft_buckets = raw.get("ttft_buckets")
+            if isinstance(ttft_buckets, dict) and ttft_buckets:
+                th = self._ttft_hist.setdefault(eid, deque(maxlen=360))
+                th.append((scrape_mono, ttft_buckets))
+                while len(th) > 1 and (scrape_mono - th[0][0]) > TTFT_WINDOW_S:
+                    th.popleft()
+                diff_b = _diff_histogram(ttft_buckets, th[0][1]) if len(th) > 1 else {}
+                active_b = diff_b if (diff_b.get(math.inf, 0.0) > 0.0) else ttft_buckets
+                q50 = _histogram_quantile(active_b, 0.50)
+                q95 = _histogram_quantile(active_b, 0.95)
+                if q50 is not None:
+                    ttft_p50_ms = int(round(q50 * 1000.0))
+                if q95 is not None:
+                    ttft_p95_ms = int(round(q95 * 1000.0))
+
             engines.append(
                 {
                     "id": eid,
@@ -1588,6 +2069,8 @@ class TelemetryCollector:
                     "spec_active": spec_active,
                     "spec_accept_pct": spec_accept_pct,
                     "spec_per_draft": spec_per_draft,
+                    "ttft_p50_ms": ttft_p50_ms,
+                    "ttft_p95_ms": ttft_p95_ms,
                     "supports_tps": supports_tps,
                     "history": {
                         "gen_tps": list(eh["gen_tps"]),
@@ -1621,10 +2104,35 @@ class TelemetryCollector:
         self._usage.flush()
         usage_summary = self._usage.summary()
 
+        host_name = _clean_label(os.uname().nodename, 64)
+        active_urls = set(self._discovered.keys())
+        standby_engines = [
+            {
+                "url": info["url"],
+                "backend": info["backend"],
+                "model_name": info["model_name"],
+                "last_seen_ts": round(info["last_seen_ts"], 1),
+            }
+            for url, info in sorted(
+                self._known_engines.items(), key=lambda kv: kv[1]["last_seen_ts"], reverse=True
+            )
+            if url not in active_urls and (now_wall - info["last_seen_ts"]) <= STANDBY_TTL_S
+        ][:8]
+
+        effective_mem_pct = mem["pct"] if is_unified else (gpu_mem_pct or 0.0)
+        alerts = self._alerts.evaluate(
+            host=host_name,
+            now_mono=now_done_mono,
+            now_wall=now_wall,
+            gpu=gpu,
+            mem_pct=effective_mem_pct,
+            engines=engines,
+        )
+
         snap = {
             "ts": round(now_wall, 3),
             "poll_interval_s": POLL_INTERVAL,
-            "host": _clean_label(os.uname().nodename, 64),
+            "host": host_name,
             "discovery": {
                 "mode": "auto",
                 "ports_scanned": len(self._last_listening_set),
@@ -1653,6 +2161,8 @@ class TelemetryCollector:
             },
             "usage": usage_summary,
             "engines": engines,
+            "standby_engines": standby_engines,
+            "alerts": alerts,
             "recent_bursts": recent,
             "history": {k: list(v) for k, v in self._hist.items()},
         }
@@ -1809,7 +2319,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.OK, "application/json; charset=utf-8", body, head_only=head_only)
             return
 
-        if path == "/api/usage":
+        if path in ("/api/usage", "/api/usage/export"):
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             start_d = (qs.get("from") or [None])[0]
             end_d = (qs.get("to") or [None])[0]
@@ -1822,11 +2332,40 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", b'{"error":"from must be <= to"}', head_only=head_only)
                     return
                 res = server.collector.query_usage(start_day=start_d, end_day=end_d)
+                scope = f"{start_d or 'start'}_{end_d or 'end'}"
             else:
                 if period not in ("today", "yesterday", "7d", "30d", "all"):
                     self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", b'{"error":"invalid period"}', head_only=head_only)
                     return
                 res = server.collector.query_usage(period=period)
+                scope = period
+            if path == "/api/usage/export":
+                fmt = (qs.get("format") or ["csv"])[0].lower()
+                view = (qs.get("view") or ["models"])[0].lower()
+                if fmt not in ("csv", "json") or view not in ("models", "daily"):
+                    self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", b'{"error":"invalid format or view"}', head_only=head_only)
+                    return
+                safe_scope = re.sub(r"[^a-zA-Z0-9_-]", "", scope) or "usage"
+                if fmt == "csv":
+                    body = _format_usage_csv(res, view=view)
+                    ctype = "text/csv; charset=utf-8"
+                    fname = f"llm-pulse-{safe_scope}-{view}.csv"
+                else:
+                    body = json.dumps(res, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
+                    ctype = "application/json; charset=utf-8"
+                    fname = f"llm-pulse-{safe_scope}.json"
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(body)
+                return
             body = json.dumps(res, ensure_ascii=False, allow_nan=False).encode("utf-8")
             self._send(HTTPStatus.OK, "application/json; charset=utf-8", body, head_only=head_only)
             return

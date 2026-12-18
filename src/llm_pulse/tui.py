@@ -115,10 +115,13 @@ COPY = {
         "tbl_bursts": "最近推理记录（估算）",
         "tbl_engines": "在线引擎",
         "tbl_usage": "周期 Token 明细",
+        "tbl_daily": "按天 Token 趋势",
         "tbl_usage_empty": "该周期暂无记录（新推理将自动落盘累计）",
         "cols_bursts": ("时间", "模型", "状态", "输入", "输出", "速度", "耗时"),
         "cols_engines": ("模型", "状态", "速度", "输入", "输出", "KV"),
         "cols_usage": ("模型", "输入", "缓存", "输出", "总计"),
+        "cols_daily": ("日期", "趋势", "输入", "输出", "总计"),
+        "standby": "待机",
         "usage_title": "Token 累计  ",
         "periods": {"today": "今日", "yesterday": "昨日", "7d": "7天", "30d": "30天", "all": "全部"},
         "usage_stats": "总计 {tot} · 输出 {out} · 输入 {inp} · 缓存 {ch}",
@@ -175,10 +178,13 @@ COPY = {
         "tbl_bursts": "Recent bursts (est.)",
         "tbl_engines": "Active engines",
         "tbl_usage": "Usage by model",
+        "tbl_daily": "Daily token trend",
         "tbl_usage_empty": "No recorded tokens in this period yet",
         "cols_bursts": ("TIME", "MODEL", "ST", "IN", "OUT", "TOK/S", "DUR"),
         "cols_engines": ("MODEL", "STATE", "TOK/S", "IN", "OUT", "KV"),
         "cols_usage": ("MODEL", "PROMPT", "CACHED", "OUTPUT", "TOTAL"),
+        "cols_daily": ("DATE", "TREND", "PROMPT", "OUTPUT", "TOTAL"),
+        "standby": "standby",
         "usage_title": "Token usage  ",
         "periods": {"today": "Today", "yesterday": "Yest", "7d": "7D", "30d": "30D", "all": "All"},
         "usage_stats": "Total {tot} · Out {out} · In {inp} · Cache {ch}",
@@ -394,6 +400,14 @@ def derive_web_root(api_url: str) -> str:
 
 
 PERIOD_ORDER = ("today", "yesterday", "7d", "30d", "all")
+TABLE_MODES = ("live", "models", "daily")
+
+
+def fmt_ms(ms: Any) -> str:
+    if ms is None:
+        return "--"
+    v = float(ms)
+    return f"{v / 1000.0:.2f}s" if v >= 1000.0 else f"{int(round(v))}ms"
 
 
 def build_view(
@@ -409,6 +423,7 @@ def build_view(
     lang: str = "zh",
     period: str = "today",
     table_mode: str = "live",
+    selected_gpu_idx: int = -1,
 ) -> Group:
     c = COPY.get(lang, COPY["zh"])
     use_big = term_w >= 96 and term_h >= 27
@@ -471,7 +486,7 @@ def build_view(
 
     hdr.add_row(left_h, right_h)
 
-    # Header line 2: model tabs
+    # Header line 2: model tabs + standby chips
     tabs = Text(no_wrap=True, overflow="ellipsis")
     for idx, e in enumerate(engines, 1):
         label = f"{idx} {clean(e.get('model_name'), 26)}"
@@ -480,6 +495,8 @@ def build_view(
         else:
             tabs.append(label, style=MUTED)
         tabs.append("   ")
+    for sb in (data.get("standby_engines") or [])[:4]:
+        tabs.append(f"○ {clean(sb.get('model_name'), 22)} ({c['standby']})   ", style=DIM)
 
     # Model state strip + full-width wavy Braille activity bar
     st_row = Table.grid(expand=True)
@@ -497,16 +514,23 @@ def build_view(
     if state == "Loaded":
         st_left.append(f"[{c['states']['Loaded']}]  ", style=f"bold {GREEN}")
 
-    st_right = Text(
-        c["run_meta"].format(r=eng["running"], q=eng["waiting"], o=fmt_num(eng["gen_total"]))
-        if eng
-        else c["no_engine_desc"],
-        style=MUTED,
-        no_wrap=True,
-    )
+    if eng:
+        meta_s = c["run_meta"].format(r=eng["running"], q=eng["waiting"], o=fmt_num(eng["gen_total"]))
+        if eng.get("ttft_p50_ms") is not None and term_w >= 106:
+            meta_s += f" · TTFT {fmt_ms(eng['ttft_p50_ms'])}"
+    else:
+        meta_s = c["no_engine_desc"]
+    st_right = Text(meta_s, style=MUTED, no_wrap=True)
     st_row.add_row(st_left, st_right)
 
-    gpu = data.get("gpu") or {}
+    gpu_raw = data.get("gpu") or {}
+    gpu_list = gpu_raw.get("gpus") or []
+    if 0 <= selected_gpu_idx < len(gpu_list):
+        gpu = {**gpu_list[selected_gpu_idx], "available": True, "gpu_count": len(gpu_list), "gpus": gpu_list}
+        gpu_tag = f" [G{gpu.get('index', selected_gpu_idx)}]"
+    else:
+        gpu = gpu_raw
+        gpu_tag = f" [ALL·{len(gpu_list)}]" if len(gpu_list) > 1 else ""
     mem = data.get("memory") or {}
     cpu = data.get("cpu") or {}
     disk = data.get("disk") or {}
@@ -582,7 +606,7 @@ def build_view(
             use_big=use_big,
         ),
         hero_card(
-            cards["gpu"],
+            cards["gpu"] + gpu_tag,
             gpu_big,
             "",
             "",
@@ -770,9 +794,38 @@ def build_view(
     )
     usage_row.add_row(u_left, u_right)
 
+    u_daily = (usage.get("daily") or {}).get(period) or []
     recent = data.get("recent_bursts") or []
     max_rows = 6 if spacious else (3 if compact_h else 4)
-    if table_mode == "models":
+    if table_mode == "daily":
+        dtbl = Table(box=None, padding=(0, 1), expand=True, show_edge=False)
+        justs = ("left", "left", "right", "right", "right")
+        for col, just in zip(c["cols_daily"], justs):
+            dtbl.add_column(col, justify=just, style=TEXT, header_style=DIM, no_wrap=True)
+        drows = list(reversed(u_daily[-max_rows:]))
+        if drows:
+            max_tot = max(1, *(int(r.get("total") or 0) for r in drows))
+            for r in drows:
+                tot = int(r.get("total") or 0)
+                filled = max(1, int(round(tot / max_tot * 10))) if tot > 0 else 0
+                bar = Text("▮" * filled + "▯" * (10 - filled), style=GREEN)
+                dtbl.add_row(
+                    Text(clean(r.get("day"), 10), style=TEXT),
+                    bar,
+                    Text(fmt_num(r.get("prompt")), style=TEXT),
+                    Text(fmt_num(r.get("output")), style=GREEN),
+                    Text(fmt_num(tot), style=f"bold {TEXT}"),
+                )
+            right_panel = Group(
+                Text(f"{c['tbl_daily']} ({c['periods'].get(period, period)})", style=f"bold {GREEN}"),
+                dtbl,
+            )
+        else:
+            right_panel = Group(
+                Text(f"{c['tbl_daily']} ({c['periods'].get(period, period)})", style=f"bold {GREEN}"),
+                Text(c["tbl_usage_empty"], style=MUTED),
+            )
+    elif table_mode == "models":
         utbl = Table(box=None, padding=(0, 1), expand=True, show_edge=False)
         justs = ("left", "right", "right", "right", "right")
         for col, just in zip(c["cols_usage"], justs):
@@ -850,6 +903,12 @@ def build_view(
 
     # Deliberate vertical rhythm: breathing space after header rule, state bar, and card tiers
     parts: list[Any] = [hdr, tabs, Rule(style=BORDER)]
+    alerts = data.get("alerts") or []
+    if alerts and not compact_h:
+        is_crit = any(a.get("level") == "crit" for a in alerts)
+        msg_k = "message_zh" if lang == "zh" else "message_en"
+        a_msg = "  ·  ".join(clean(a.get(msg_k) or a.get("message_en"), 72) for a in alerts[:2])
+        parts.append(Text(f"▲ {a_msg}", style=f"bold {RED if is_crit else AMBER}", no_wrap=True, overflow="ellipsis"))
     if spacious:
         parts.append(Text(""))
     parts.extend([st_row, state_bar])
@@ -962,6 +1021,7 @@ def run_tui(*, api: str | None = None, lang: str = "zh", once: bool = False) -> 
     worker.start()
 
     selected_id: str | None = None
+    selected_gpu_idx = -1
     period = "today"
     table_mode = "live"
     last_seq = shared["seq"]
@@ -989,6 +1049,7 @@ def run_tui(*, api: str | None = None, lang: str = "zh", once: bool = False) -> 
                 lang,
                 period,
                 table_mode,
+                selected_gpu_idx,
             ),
             console=console,
             screen=True,
@@ -1019,8 +1080,14 @@ def run_tui(*, api: str | None = None, lang: str = "zh", once: bool = False) -> 
                         period = PERIOD_ORDER[(PERIOD_ORDER.index(period) + 1) % len(PERIOD_ORDER)]
                         dirty = True
                     elif ch in ("m", "M"):
-                        table_mode = "models" if table_mode == "live" else "live"
+                        table_mode = TABLE_MODES[(TABLE_MODES.index(table_mode) + 1) % len(TABLE_MODES)]
                         dirty = True
+                    elif ch in ("g", "G"):
+                        with state_lock:
+                            gpus = ((shared["data"] or {}).get("gpu") or {}).get("gpus") or []
+                        if len(gpus) > 1:
+                            selected_gpu_idx = -1 if selected_gpu_idx >= len(gpus) - 1 else selected_gpu_idx + 1
+                            dirty = True
                     elif ch.isdigit() and ch != "0":
                         idx = int(ch) - 1
                         with state_lock:
@@ -1058,6 +1125,7 @@ def run_tui(*, api: str | None = None, lang: str = "zh", once: bool = False) -> 
                             lang,
                             period,
                             table_mode,
+                            selected_gpu_idx,
                         ),
                         refresh=True,
                     )

@@ -408,3 +408,138 @@ def test_tui_fallback_in_memory_and_compact_80x24() -> None:
         console.print(tui.build_view(snap, "v1", False, "API", tui.DEFAULT_API, None, 80, 24, 0, lang))
         lines = console.export_text().splitlines()
         assert len(lines) <= 24, f"{lang} rendered {len(lines)} lines at 80x24"
+
+
+def test_ttft_histogram_quantile_and_vllm_parsing() -> None:
+    text = """
+vllm:prompt_tokens_total{model_name="qwen4",engine="0"} 1000
+vllm:generation_tokens_total{model_name="qwen4",engine="0"} 250
+vllm:time_to_first_token_seconds_bucket{le="0.1",model_name="qwen4",engine="0"} 20
+vllm:time_to_first_token_seconds_bucket{le="0.25",model_name="qwen4",engine="0"} 200
+vllm:time_to_first_token_seconds_bucket{le="0.5",model_name="qwen4",engine="0"} 600
+vllm:time_to_first_token_seconds_bucket{le="1.0",model_name="qwen4",engine="0"} 900
+vllm:time_to_first_token_seconds_bucket{le="2.5",model_name="qwen4",engine="0"} 960
+vllm:time_to_first_token_seconds_bucket{le="+Inf",model_name="qwen4",engine="0"} 1000
+"""
+    parsed = server.parse_vllm_text(text)
+    assert parsed is not None
+    b = parsed["ttft_buckets"]
+    assert b is not None
+    p50 = server._histogram_quantile(b, 0.50)
+    p95 = server._histogram_quantile(b, 0.95)
+    assert p50 is not None and 0.40 <= p50 <= 0.48
+    assert p95 is not None and 2.1 <= p95 <= 2.4
+
+
+def test_generic_openai_models_probe_and_standby_persistence(monkeypatch, tmp_path) -> None:
+    payload = json.dumps({"object": "list", "data": [{"id": "whisper-large-v3"}]}).encode("utf-8")
+    monkeypatch.setattr(server, "_http_get_ex", lambda *_a, **_kw: (200, "application/json", payload))
+    oa = server.scrape_openai_models(None, "http://127.0.0.1:8005")  # type: ignore[arg-type]
+    assert isinstance(oa, dict)
+    assert oa["backend"] == "openai"
+    assert oa["model_name"] == "whisper-large-v3"
+    assert oa["supports_tps"] is False
+
+    monkeypatch.setattr(server, "_http_get_ex", lambda *_a, **_kw: (401, "application/json", b"{}"))
+    assert server.scrape_openai_models(None, "http://127.0.0.1:4000") == "auth_rejected"
+
+    db = tmp_path / "standby.db"
+    st = server.UsageStore(db)
+    now = time.time()
+    st.upsert_known_engine("http://127.0.0.1:8005", "vllm", "qwen3-asr", now)
+    st.close()
+
+    st2 = server.UsageStore(db)
+    known = st2.load_known_engines()
+    assert "http://127.0.0.1:8005" in known
+    assert known["http://127.0.0.1:8005"]["model_name"] == "qwen3-asr"
+    st2.close()
+
+
+def test_csv_export_formula_sanitization_and_daily_summary(tmp_path) -> None:
+    from datetime import datetime
+
+    store = server.UsageStore(tmp_path / "exp.db")
+    now = datetime.now().replace(minute=0, second=0, microsecond=0).timestamp()
+    store.record(wall_ts=now, model="=evil_model", backend="vllm", prompt=500, compute_prompt=100, cached=400, output=50)
+    summ = store.summary()
+    assert len(summ["daily"]["today"]) == 1
+    assert summ["daily"]["today"][0]["total"] == 550
+
+    res = store.query_range(None, None)
+    csv_models = server._format_usage_csv(res, view="models").decode("utf-8-sig")
+    assert "'=evil_model,500,100,400,50,550" in csv_models
+    assert "TOTAL,500,100,400,50,550" in csv_models
+
+    csv_daily = server._format_usage_csv(res, view="daily").decode("utf-8-sig")
+    assert "day,prompt_tokens,compute_prompt_tokens,cached_tokens,output_tokens,total_tokens" in csv_daily
+    store.close()
+
+
+def test_alert_manager_sustained_threshold_and_engine_offline() -> None:
+    mgr = server.AlertManager(webhook_url=None)
+    gpu_hot = {"temp_c": 85.0}
+    # At t=0: starts tracking, does not fire yet
+    a0 = mgr.evaluate(host="h1", now_mono=100.0, now_wall=1000.0, gpu=gpu_hot, mem_pct=50.0, engines=[])
+    assert a0 == []
+    # At t=11s: sustained >= 10s -> fires
+    a1 = mgr.evaluate(host="h1", now_mono=111.0, now_wall=1011.0, gpu=gpu_hot, mem_pct=50.0, engines=[])
+    assert len(a1) == 1 and a1[0]["code"] == "gpu_temp"
+    # Recovery clears alert immediately
+    a2 = mgr.evaluate(host="h1", now_mono=112.0, now_wall=1012.0, gpu={"temp_c": 70.0}, mem_pct=50.0, engines=[])
+    assert a2 == []
+
+    # Engine offline transient alert
+    mgr.notify_engine_offline("http://127.0.0.1:8005", "qwen3-asr", 120.0, 1020.0, "h1")
+    a3 = mgr.evaluate(host="h1", now_mono=125.0, now_wall=1025.0, gpu={"temp_c": 70.0}, mem_pct=50.0, engines=[])
+    assert len(a3) == 1 and a3[0]["code"] == "engine_offline"
+    mgr.clear_engine_offline("http://127.0.0.1:8005")
+    a4 = mgr.evaluate(host="h1", now_mono=126.0, now_wall=1026.0, gpu={"temp_c": 70.0}, mem_pct=50.0, engines=[])
+    assert a4 == []
+
+
+def test_tui_daily_mode_standby_and_multi_gpu_render() -> None:
+    snap = {
+        "host": "rig",
+        "poll_interval_s": 1.0,
+        "gpu": {
+            "available": True,
+            "name": "2× RTX 4090",
+            "gpu_count": 2,
+            "is_unified": False,
+            "util_pct": 65.0,
+            "temp_c": 72.0,
+            "power_w": 420.0,
+            "power_limit_w": 900.0,
+            "clock_sm_mhz": 2520,
+            "compute_procs": 2,
+            "gpus": [
+                {"index": 0, "name": "RTX 4090", "is_unified": False, "util_pct": 80.0, "temp_c": 72.0, "power_w": 240.0, "power_limit_w": 450.0, "clock_sm_mhz": 2520, "vram_used_gib": 18.0, "vram_total_gib": 24.0, "compute_mem_gib": 18.0, "compute_procs": 1},
+                {"index": 1, "name": "RTX 4090", "is_unified": False, "util_pct": 50.0, "temp_c": 65.0, "power_w": 180.0, "power_limit_w": 450.0, "clock_sm_mhz": 2400, "vram_used_gib": 12.0, "vram_total_gib": 24.0, "compute_mem_gib": 12.0, "compute_procs": 1},
+            ],
+        },
+        "memory": {"is_unified": False, "used_gib": 32.0, "total_gib": 128.0, "avail_gib": 96.0, "pct": 25.0, "compute_gib": 30.0, "compute_total_gib": 48.0, "compute_pct": 62.5},
+        "cpu": {"pct": 12.0, "cores": 32},
+        "disk": {"read_mibs": 0.0, "write_mibs": 0.0},
+        "aggregate": {"gen_tps": 90.0, "prefill_tps": 0.0, "engines_online": 1},
+        "usage": {
+            "periods": {"7d": {"total": 250000, "output": 50000, "prompt": 200000, "cached": 120000}},
+            "by_model": {"7d": []},
+            "daily": {"7d": [{"day": "2026-12-18", "prompt": 200000, "cached": 120000, "output": 50000, "total": 250000}]},
+        },
+        "engines": [
+            {"id": "v1", "backend": "vllm", "url": "http://127.0.0.1:8001", "model_name": "qwen4", "state": "Generating", "running": 2, "waiting": 0, "kv_pct": 20.0, "gen_tps": 90.0, "prefill_tps": 0.0, "prompt_total": 1000, "gen_total": 500, "prefix_queries": 1000, "prefix_hits": 800, "prefix_hit_pct": 80.0, "ttft_p50_ms": 320, "ttft_p95_ms": 810, "supports_tps": True, "history": {"gen_tps": [90.0], "prefill_tps": [0.0], "kv_pct": [20.0]}},
+        ],
+        "standby_engines": [{"url": "http://127.0.0.1:8005", "backend": "vllm", "model_name": "qwen3-asr", "last_seen_ts": time.time()}],
+        "alerts": [{"id": "gpu_temp", "code": "gpu_temp", "level": "warn", "message_zh": "温度提醒", "message_en": "Temp warn"}],
+        "recent_bursts": [],
+        "history": {"gpu_util": [65.0], "gpu_temp": [72.0], "gpu_power": [420.0], "mem_pct": [62.5], "cpu_pct": [12.0], "disk_total": [0.0]},
+    }
+    console = Console(record=True, width=120, height=32)
+    console.print(tui.build_view(snap, "v1", False, "API", tui.DEFAULT_API, None, 120, 32, 0, "zh", "7d", "daily", 0))
+    txt = console.export_text()
+    assert "qwen3-asr (待机)" in txt
+    assert "TTFT 320ms" in txt
+    assert "[G0]" in txt
+    assert "2026-12-18" in txt
+    assert "温度提醒" in txt

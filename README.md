@@ -99,12 +99,17 @@ All settings can be passed via CLI flags (`llm-pulse serve --help`) or environme
 | `LLM_PULSE_DATA_DIR` | `~/.local/share/llm-pulse` | Directory storing persistent SQLite token ledger (`usage.db`) |
 | `LLM_PULSE_POLL_INTERVAL` | `1.0` | Telemetry poll interval in seconds |
 | `LLM_PULSE_DISCOVERY_INTERVAL` | `5.0` | Local port discovery interval in seconds |
+| `LLM_PULSE_ALERT_TEMP_C` | `83` | Sustained (10s) GPU temperature alert threshold (°C) |
+| `LLM_PULSE_ALERT_KV_PCT` | `90` | Sustained (10s) KV cache saturation alert threshold (%) |
+| `LLM_PULSE_ALERT_MEM_PCT` | `95` | Sustained (10s) memory pressure alert threshold (%) |
+| `LLM_PULSE_WEBHOOK_URL` | *(empty)* | Optional HTTP(S) webhook URL for threshold / engine-offline alerts |
 
 ## Keyboard Shortcuts (Web & TUI)
 
 - `1–9` — Switch focused model / engine
+- `G` — Switch focused GPU (on multi-GPU machines)
 - `T` — Cycle token usage period (`Today / Yesterday / 7D / 30D / All`)
-- `M` — Toggle bottom-right table between live bursts and per-model token usage
+- `M` — Cycle bottom-right table (`Live Bursts / By Model / Daily Trend`)
 - `Space` — Pause / resume polling
 - `r` — Refresh immediately
 - `L` — Toggle English / Chinese

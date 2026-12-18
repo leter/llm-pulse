@@ -10,6 +10,7 @@
     llamacpp: 'llama.cpp',
     strata: 'Strata',
     ollama: 'Ollama',
+    openai: 'OpenAI',
   };
 
   const I18N = {
@@ -98,9 +99,17 @@
       tblEnginesCols: ['模型', '端口', '状态', '速度', '累计输入', '累计输出', 'KV 占比'],
       tblUsageTitle: '周期 Token 明细',
       tblUsageCols: ['模型', '输入', '缓存复用', '输出', '总计'],
+      tblDailyTitle: '按天 Token 趋势',
+      tblDailyCols: ['日期', '趋势', '输入', '缓存复用', '输出', '总计'],
       tblUsageEmpty: '该周期暂无记录（新推理请求会自动按小时落盘累计）',
       tblTabLive: '实时',
       tblTabModels: '按模型统计',
+      tblTabDaily: '按天趋势',
+      standbyTag: '待机',
+      standbyTip: (url, when) => `按需待机 · ${url} · 上次在线 ${when}`,
+      gpuAll: '全部',
+      expCsvTip: '导出当前周期 CSV',
+      expJsonTip: '导出当前周期 JSON',
       usageTitle: 'Token 累计',
       periods: {
         today: '今日',
@@ -206,9 +215,17 @@
       tblEnginesCols: ['MODEL', 'PORT', 'STATE', 'TOK/S', 'PROMPT', 'OUTPUT', 'KV'],
       tblUsageTitle: 'Usage by Model',
       tblUsageCols: ['MODEL', 'PROMPT', 'CACHED', 'OUTPUT', 'TOTAL'],
+      tblDailyTitle: 'Daily Token Trend',
+      tblDailyCols: ['DATE', 'TREND', 'PROMPT', 'CACHED', 'OUTPUT', 'TOTAL'],
       tblUsageEmpty: 'No recorded tokens in this period yet',
       tblTabLive: 'Live',
       tblTabModels: 'By Model',
+      tblTabDaily: 'Daily',
+      standbyTag: 'standby',
+      standbyTip: (url, when) => `Standby · ${url} · last seen ${when}`,
+      gpuAll: 'ALL',
+      expCsvTip: 'Export current period as CSV',
+      expJsonTip: 'Export current period as JSON',
       usageTitle: 'Token Usage',
       periods: {
         today: 'Today',
@@ -244,10 +261,13 @@
   }
 
   const PERIOD_ORDER = ['today', 'yesterday', '7d', '30d', 'all'];
+  const TABLE_MODES = ['live', 'models', 'daily'];
   let lang = loadLang();
   let selectedId = null;
+  let selectedGpuIdx = -1; // -1 = aggregate all GPUs, >=0 = specific GPU index
   let selectedPeriod = 'today';
-  let tableMode = 'live'; // 'live' | 'models'
+  let tableMode = 'live'; // 'live' | 'models' | 'daily'
+  let dismissedAlertIds = new Set();
   let customUsageData = null;
   let customRangeKey = '';
   let customState = 'idle'; // 'idle' | 'loading' | 'ok' | 'invalid' | 'error'
@@ -395,6 +415,11 @@
     setText('uk-cached', d.ukCached);
     setText('tbl-tab-live', d.tblTabLive);
     setText('tbl-tab-models', d.tblTabModels);
+    setText('tbl-tab-daily', d.tblTabDaily);
+    const expCsv = document.getElementById('btn-exp-csv');
+    const expJson = document.getElementById('btn-exp-json');
+    if (expCsv) expCsv.title = d.expCsvTip;
+    if (expJson) expJson.title = d.expJsonTip;
     document.querySelectorAll('#period-pills .pill').forEach((btn) => {
       const p = btn.dataset.period;
       if (p && d.periods[p]) btn.textContent = d.periods[p];
@@ -474,45 +499,107 @@
     }
   }
 
-  function renderTabs(engines) {
+  function fmtMs(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n < 0) return '--';
+    return n >= 1000 ? `${(n / 1000).toFixed(2)}s` : `${Math.round(n)}ms`;
+  }
+
+  function renderTabs(engines, standby) {
     const box = document.getElementById('engine-tabs');
     if (!box) return;
-    if (!engines.length) {
+    const d = t();
+    const stList = Array.isArray(standby) ? standby : [];
+    if (!engines.length && !stList.length) {
       box.replaceChildren();
       return;
     }
-    if (!selectedId || !engines.some((e) => e.id === selectedId)) {
+    if (engines.length && (!selectedId || !engines.some((e) => e.id === selectedId))) {
       const main = engines.find((e) => e.role === 'main') || engines[0];
       selectedId = main.id;
     }
 
-    const existing = new Map();
-    Array.from(box.children).forEach((btn) => {
-      if (btn.dataset && btn.dataset.engineId) existing.set(btn.dataset.engineId, btn);
-    });
-    const wantedIds = new Set(engines.map((e) => e.id));
-    existing.forEach((btn, id) => {
-      if (!wantedIds.has(id)) btn.remove();
-    });
-
+    const frag = document.createDocumentFragment();
     engines.forEach((e, idx) => {
-      let btn = existing.get(e.id);
-      if (!btn) {
-        btn = document.createElement('button');
-        btn.type = 'button';
-        btn.dataset.engineId = e.id;
-        btn.addEventListener('click', () => {
-          selectedId = e.id;
-          if (lastData) render(lastData);
-        });
-        box.appendChild(btn);
-      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.dataset.engineId = e.id;
       const isActive = e.id === selectedId;
       btn.className = isActive ? 'tab active' : 'tab';
       btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
-      const label = `${idx + 1} ${e.model_name}`;
-      if (btn.textContent !== label) btn.textContent = label;
+      btn.textContent = `${idx + 1} ${e.model_name}`;
+      btn.addEventListener('click', () => {
+        selectedId = e.id;
+        if (lastData) render(lastData);
+      });
+      frag.appendChild(btn);
     });
+
+    stList.slice(0, 4).forEach((s) => {
+      const chip = document.createElement('span');
+      chip.className = 'tab-standby';
+      chip.textContent = `○ ${s.model_name} (${d.standbyTag})`;
+      const when = s.last_seen_ts ? new Date(Number(s.last_seen_ts) * 1000).toLocaleTimeString() : '--';
+      chip.title = d.standbyTip(s.url || '', when);
+      frag.appendChild(chip);
+    });
+    box.replaceChildren(frag);
+  }
+
+  function renderAlerts(alerts) {
+    const bar = document.getElementById('alert-bar');
+    if (!bar) return;
+    const list = Array.isArray(alerts) ? alerts : [];
+    const activeIds = new Set(list.map((a) => a.id));
+    dismissedAlertIds.forEach((id) => {
+      if (!activeIds.has(id)) dismissedAlertIds.delete(id);
+    });
+    const visible = list.filter((a) => !dismissedAlertIds.has(a.id));
+    if (!visible.length) {
+      bar.className = 'alert-bar';
+      return;
+    }
+    const isCrit = visible.some((a) => a.level === 'crit');
+    bar.className = 'alert-bar show' + (isCrit ? ' crit' : '');
+    const msg = visible.map((a) => (lang === 'zh' ? a.message_zh : a.message_en)).join('  ·  ');
+    setText('alert-text', `▲ ${msg}`);
+  }
+
+  function renderGpuSelector(gpu) {
+    const box = document.getElementById('gpu-pills');
+    const meta = document.getElementById('m-gpu');
+    const gpus = Array.isArray(gpu.gpus) ? gpu.gpus : [];
+    if (gpus.length <= 1) {
+      selectedGpuIdx = -1;
+      if (box) box.className = 'gpu-pills';
+      if (meta) meta.style.display = '';
+      return gpu;
+    }
+    if (selectedGpuIdx >= gpus.length) selectedGpuIdx = -1;
+    if (meta) meta.style.display = 'none';
+    if (box) {
+      box.className = 'gpu-pills show';
+      const d = t();
+      const frag = document.createDocumentFragment();
+      const addPill = (label, idx) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'pill' + (selectedGpuIdx === idx ? ' active' : '');
+        btn.textContent = label;
+        btn.addEventListener('click', () => {
+          selectedGpuIdx = idx;
+          if (lastData) render(lastData);
+        });
+        frag.appendChild(btn);
+      };
+      addPill(d.gpuAll, -1);
+      gpus.forEach((g, i) => addPill(`G${g.index != null ? g.index : i}`, i));
+      box.replaceChildren(frag);
+    }
+    if (selectedGpuIdx >= 0 && gpus[selectedGpuIdx]) {
+      return { ...gpus[selectedGpuIdx], available: true, gpu_count: gpus.length, gpus };
+    }
+    return gpu;
   }
 
   function buildTableHead(headers) {
@@ -538,17 +625,18 @@
     const d = t();
     if (selectedPeriod === 'custom') {
       if (customState === 'invalid') {
-        return { totals: null, byModel: [], rangeLabel: d.customInvalid, emptyMsg: d.customInvalid };
+        return { totals: null, byModel: [], daily: [], rangeLabel: d.customInvalid, emptyMsg: d.customInvalid };
       }
       if (customState === 'error') {
-        return { totals: null, byModel: [], rangeLabel: d.customError, emptyMsg: d.customError };
+        return { totals: null, byModel: [], daily: [], rangeLabel: d.customError, emptyMsg: d.customError };
       }
       if (!customUsageData) {
-        return { totals: null, byModel: [], rangeLabel: d.customLoading, emptyMsg: d.customLoading };
+        return { totals: null, byModel: [], daily: [], rangeLabel: d.customLoading, emptyMsg: d.customLoading };
       }
       return {
         totals: customUsageData.totals || { prompt: 0, cached: 0, output: 0, total: 0 },
         byModel: Array.isArray(customUsageData.by_model) ? customUsageData.by_model : [],
+        daily: Array.isArray(customUsageData.daily) ? customUsageData.daily : [],
         rangeLabel: `${customUsageData.start_day || '...'} ~ ${customUsageData.end_day || '...'}`,
         emptyMsg: d.tblUsageEmpty,
       };
@@ -556,6 +644,7 @@
     const usage = (data && data.usage) || {};
     const periods = usage.periods || {};
     const byModelMap = usage.by_model || {};
+    const dailyMap = usage.daily || {};
     const p = periods[selectedPeriod] || { prompt: 0, cached: 0, output: 0, total: 0 };
     const rangeLabel = p.start_day && p.end_day
       ? (p.start_day === p.end_day ? p.start_day : `${p.start_day} ~ ${p.end_day}`)
@@ -563,6 +652,7 @@
     return {
       totals: p,
       byModel: Array.isArray(byModelMap[selectedPeriod]) ? byModelMap[selectedPeriod] : [],
+      daily: Array.isArray(dailyMap[selectedPeriod]) ? dailyMap[selectedPeriod] : [],
       rangeLabel,
       emptyMsg: d.tblUsageEmpty,
     };
@@ -601,8 +691,50 @@
 
     const btnLive = document.getElementById('tbl-tab-live');
     const btnModels = document.getElementById('tbl-tab-models');
+    const btnDaily = document.getElementById('tbl-tab-daily');
     if (btnLive) btnLive.classList.toggle('active', tableMode === 'live');
     if (btnModels) btnModels.classList.toggle('active', tableMode === 'models');
+    if (btnDaily) btnDaily.classList.toggle('active', tableMode === 'daily');
+
+    if (tableMode === 'daily') {
+      const view = activeUsageView(data);
+      setText('tbl-title', d.tblDailyTitle);
+      setText('tbl-sub', `${d.periods[selectedPeriod] || selectedPeriod} · ${view.rangeLabel}`);
+      buildTableHead(d.tblDailyCols);
+      const rows = view.daily.slice(-7).reverse();
+      if (rows.length === 0) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 6;
+        td.className = customState === 'invalid' || customState === 'error' ? 'st-warn' : 'st-idle';
+        td.textContent = view.emptyMsg || d.tblUsageEmpty;
+        tr.appendChild(td);
+        frag.appendChild(tr);
+      } else {
+        const maxTot = Math.max(1, ...rows.map((r) => Number(r.total || 0)));
+        rows.forEach((r) => {
+          const tr = document.createElement('tr');
+          appendCell(tr, String(r.day || '--'));
+          const barTd = document.createElement('td');
+          const wrap = document.createElement('span');
+          wrap.className = 'daily-bar-wrap';
+          const fill = document.createElement('span');
+          fill.className = 'daily-bar-fill';
+          const pct = Math.max(4, Math.min(100, (Number(r.total || 0) / maxTot) * 100));
+          fill.style.width = `${pct.toFixed(0)}%`;
+          wrap.appendChild(fill);
+          barTd.appendChild(wrap);
+          tr.appendChild(barTd);
+          appendCell(tr, fmtNum(r.prompt));
+          appendCell(tr, fmtNum(r.cached));
+          appendCell(tr, fmtNum(r.output), 'st-done');
+          appendCell(tr, fmtNum(r.total));
+          frag.appendChild(tr);
+        });
+      }
+      tbody.replaceChildren(frag);
+      return;
+    }
 
     if (tableMode === 'models') {
       const view = activeUsageView(data);
@@ -684,7 +816,8 @@
     const rawPoll = Number(data && data.poll_interval_s);
     if (Number.isFinite(rawPoll) && rawPoll > 0) lastPollIntervalS = rawPoll;
     const engines = Array.isArray(data.engines) ? data.engines : [];
-    renderTabs(engines);
+    renderTabs(engines, data.standby_engines);
+    renderAlerts(data.alerts);
 
     const eng = engines.find((e) => e.id === selectedId) || engines[0] || null;
     if (eng) {
@@ -739,15 +872,27 @@
       el.textContent = active ? `[${label}]` : label;
     });
 
-    const gpu = data.gpu || {};
+    const gpuRaw = data.gpu || {};
+    const gpu = renderGpuSelector(gpuRaw);
+    const metaEl = document.getElementById('state-meta');
     if (eng) {
-      setText('state-meta', d.stateMeta(eng.running, eng.waiting, fmtNum(eng.gen_total), fmtNum(eng.prompt_total)));
+      let metaStr = d.stateMeta(eng.running, eng.waiting, fmtNum(eng.gen_total), fmtNum(eng.prompt_total));
+      if (eng.ttft_p50_ms != null) {
+        metaStr += ` · TTFT ${fmtMs(eng.ttft_p50_ms)}`;
+        if (metaEl) {
+          metaEl.title = `TTFT P50 ${fmtMs(eng.ttft_p50_ms)}` + (eng.ttft_p95_ms != null ? ` / P95 ${fmtMs(eng.ttft_p95_ms)}` : '');
+        }
+      } else if (metaEl) {
+        metaEl.title = '';
+      }
+      setText('state-meta', metaStr);
       const isBusy = state === 'Generating' || state === 'Reading';
       // State wave reflects live GPU compute activity while running (avoids duplicating bottom KV bar)
       const wavePct = isBusy ? Math.max(12, Math.min(100, Number(gpu.util_pct || 0) || Number(eng.kv_pct || 0) || 100)) : 0;
       setWaveBar('state-bar', wavePct, state === 'Queued' ? 'amber' : 'green', isBusy && !paused);
     } else {
       setText('state-meta', d.noEngineDesc);
+      if (metaEl) metaEl.title = '';
       setWaveBar('state-bar', 0, 'green', false);
     }
 
@@ -797,12 +942,14 @@
     setText('t-mem', isUnified ? d.cards.mem : d.vramTitle);
     const memPctEl = document.getElementById('v-mem-pct');
     let activeMemPct = 0;
-    if (!isUnified && mem.compute_gib != null && mem.compute_total_gib) {
-      activeMemPct = Number(mem.compute_pct || 0);
+    if (!isUnified && (gpu.vram_used_gib != null && gpu.vram_total_gib ? true : (mem.compute_gib != null && mem.compute_total_gib))) {
+      const vUsed = gpu.vram_used_gib != null ? Number(gpu.vram_used_gib) : Number(mem.compute_gib);
+      const vTot = gpu.vram_total_gib ? Number(gpu.vram_total_gib) : Number(mem.compute_total_gib);
+      activeMemPct = vTot > 0 ? (vUsed / vTot) * 100 : 0;
       const vpct = Math.round(activeMemPct);
       setText('v-mem-pct', String(vpct));
       if (memPctEl) memPctEl.className = vpct >= 90 ? 'hero-val amber' : 'hero-val';
-      setText('v-mem', `${Number(mem.compute_gib).toFixed(1)} / ${Number(mem.compute_total_gib).toFixed(0)} GiB`);
+      setText('v-mem', `${vUsed.toFixed(1)} / ${vTot.toFixed(0)} GiB`);
       setText('s-mem', `${gpu.compute_procs || 0} CUDA procs`);
     } else {
       activeMemPct = Number(mem.pct || 0);
@@ -1059,11 +1206,38 @@
     selectPeriod(PERIOD_ORDER[(idx + 1) % PERIOD_ORDER.length]);
   }
 
+  function exportUsage(fmt) {
+    const view = tableMode === 'daily' ? 'daily' : 'models';
+    let qs = `format=${encodeURIComponent(fmt)}&view=${encodeURIComponent(view)}`;
+    if (selectedPeriod === 'custom') {
+      const f = document.getElementById('date-from');
+      const to = document.getElementById('date-to');
+      if (!f || !to || !f.value || !to.value || f.value > to.value) return;
+      qs += `&from=${encodeURIComponent(f.value)}&to=${encodeURIComponent(to.value)}`;
+    } else {
+      qs += `&period=${encodeURIComponent(selectedPeriod)}`;
+    }
+    window.location.href = `/api/usage/export?${qs}`;
+  }
+
   initWaveBars();
   applyStaticCopy();
   document.getElementById('btn-pause').addEventListener('click', togglePause);
   document.getElementById('btn-refresh').addEventListener('click', manualRefresh);
   document.getElementById('btn-lang').addEventListener('click', toggleLang);
+  const alertDismiss = document.getElementById('alert-dismiss');
+  if (alertDismiss) {
+    alertDismiss.addEventListener('click', () => {
+      if (lastData && Array.isArray(lastData.alerts)) {
+        lastData.alerts.forEach((a) => dismissedAlertIds.add(a.id));
+      }
+      renderAlerts([]);
+    });
+  }
+  const btnExpCsv = document.getElementById('btn-exp-csv');
+  const btnExpJson = document.getElementById('btn-exp-json');
+  if (btnExpCsv) btnExpCsv.addEventListener('click', () => exportUsage('csv'));
+  if (btnExpJson) btnExpJson.addEventListener('click', () => exportUsage('json'));
   document.querySelectorAll('#period-pills .pill').forEach((btn) => {
     btn.addEventListener('click', () => selectPeriod(btn.dataset.period));
   });
@@ -1073,8 +1247,10 @@
   if (dateTo) dateTo.addEventListener('change', () => fetchCustomUsage(false));
   const tblLiveBtn = document.getElementById('tbl-tab-live');
   const tblModelsBtn = document.getElementById('tbl-tab-models');
+  const tblDailyBtn = document.getElementById('tbl-tab-daily');
   if (tblLiveBtn) tblLiveBtn.addEventListener('click', () => { tableMode = 'live'; if (lastData) render(lastData); });
   if (tblModelsBtn) tblModelsBtn.addEventListener('click', () => { tableMode = 'models'; if (lastData) render(lastData); });
+  if (tblDailyBtn) tblDailyBtn.addEventListener('click', () => { tableMode = 'daily'; if (lastData) render(lastData); });
 
   document.addEventListener('keydown', (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -1095,8 +1271,13 @@
       cyclePeriod();
     } else if (e.key === 'm' || e.key === 'M') {
       e.preventDefault();
-      tableMode = tableMode === 'live' ? 'models' : 'live';
+      const idx = TABLE_MODES.indexOf(tableMode);
+      tableMode = TABLE_MODES[(idx + 1) % TABLE_MODES.length];
       if (lastData) render(lastData);
+    } else if ((e.key === 'g' || e.key === 'G') && lastData && lastData.gpu && Array.isArray(lastData.gpu.gpus) && lastData.gpu.gpus.length > 1) {
+      e.preventDefault();
+      selectedGpuIdx = selectedGpuIdx >= lastData.gpu.gpus.length - 1 ? -1 : selectedGpuIdx + 1;
+      render(lastData);
     } else if (e.key >= '1' && e.key <= '9' && lastData && Array.isArray(lastData.engines)) {
       const idx = Number(e.key) - 1;
       if (lastData.engines[idx]) {
