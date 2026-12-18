@@ -2,6 +2,15 @@
   'use strict';
 
   const LANG_KEY = 'llm-pulse-lang';
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  const BACKEND_LABELS = {
+    vllm: 'vLLM',
+    sglang: 'SGLang',
+    llamacpp: 'llama.cpp',
+    strata: 'Strata',
+    ollama: 'Ollama',
+  };
 
   const I18N = {
     zh: {
@@ -51,12 +60,11 @@
       powerSubDefault: 'NVIDIA GPU',
       vramTitle: '显存占用',
       barVram: 'GPU 显存',
-      barVramText: (used, total, pct) => `${used} / ${total} GiB · ${pct}%`,
       noTpsBackend: '该后端未暴露实时 tok/s',
-      cacheHitVal: (pct) => `${pct} % 命中`,
-      cacheKvVal: (pct) => `KV ${pct} %`,
-      cacheSpecSub: (mul, pct) => `累计投机 ${mul}×（接受率 ${pct}%）`,
-      cachePrefixSub: (h, q) => `累计命中 ${h} / ${q}`,
+      cacheHitVal: (pct) => `${pct}% 命中`,
+      cacheKvVal: (pct) => `KV ${pct}%`,
+      cacheSpecSub: (mul, pct) => `投机 ${mul}×（${pct}%）`,
+      cachePrefixSub: (h, q) => `命中 ${h} / ${q}`,
       cacheNone: '无在线引擎',
       cpuSub: (cores, host) => `${cores} 核心 · ${host}`,
       diskSub: (w) => `写入 ${w} MiB/s`,
@@ -65,9 +73,10 @@
         ai: 'GPU 计算占用',
         ram: '系统统一内存',
       },
-      barKvText: (pct, run) => `${pct} % · 运行中 ${run}`,
-      barAiText: (used, total, pct) => `${used} / ${total} GiB · ${pct}%（共享内存）`,
-      barRamText: (used, total, pct) => `${used} / ${total} GiB · ${pct}%`,
+      barKvMeta: (run) => `运行中 ${run}`,
+      barAiMeta: (used, total) => `${used} / ${total} GiB（共享内存）`,
+      barVramMeta: (used, total) => `${used} / ${total} GiB`,
+      barRamMeta: (used, total) => `${used} / ${total} GiB`,
       tblBurstsTitle: '最近推理记录',
       tblBurstsSub: (n) => `采样估算吞吐 · ${n} 个引擎在线`,
       tblBurstsCols: ['时间', '模型', '状态', '输入', '缓存复用', '输出', '速度', '耗时'],
@@ -134,12 +143,11 @@
       powerSubDefault: 'NVIDIA GPU',
       vramTitle: 'GPU VRAM',
       barVram: 'GPU VRAM',
-      barVramText: (used, total, pct) => `${used} / ${total} GiB · ${pct}%`,
       noTpsBackend: 'backend has no live tok/s',
-      cacheHitVal: (pct) => `${pct} % hit`,
-      cacheKvVal: (pct) => `KV ${pct} %`,
-      cacheSpecSub: (mul, pct) => `cum. spec ${mul}× (${pct}% accept)`,
-      cachePrefixSub: (h, q) => `cum. prefix ${h} / ${q}`,
+      cacheHitVal: (pct) => `${pct}% hit`,
+      cacheKvVal: (pct) => `KV ${pct}%`,
+      cacheSpecSub: (mul, pct) => `spec ${mul}× (${pct}%)`,
+      cachePrefixSub: (h, q) => `prefix ${h} / ${q}`,
       cacheNone: 'no active engine',
       cpuSub: (cores, host) => `${cores} cores · ${host}`,
       diskSub: (w) => `write ${w} MiB/s`,
@@ -148,9 +156,10 @@
         ai: 'GPU Compute Alloc',
         ram: 'System Unified RAM',
       },
-      barKvText: (pct, run) => `${pct} % · running ${run}`,
-      barAiText: (used, total, pct) => `${used} / ${total} GiB · ${pct}% (shared)`,
-      barRamText: (used, total, pct) => `${used} / ${total} GiB · ${pct}%`,
+      barKvMeta: (run) => `running ${run}`,
+      barAiMeta: (used, total) => `${used} / ${total} GiB (shared)`,
+      barVramMeta: (used, total) => `${used} / ${total} GiB`,
+      barRamMeta: (used, total) => `${used} / ${total} GiB`,
       tblBurstsTitle: 'Recent Bursts',
       tblBurstsSub: (n) => `sampled estimate · ${n} engines online`,
       tblBurstsCols: ['TIME', 'MODEL', 'STATUS', 'PROMPT', 'REUSED', 'OUTPUT', 'TOK/S', 'DUR'],
@@ -190,7 +199,6 @@
   let lastData = null;
   let inFlight = false;
   let pollSeq = 0;
-  let pulsePhase = 0;
 
   function t() {
     return I18N[lang] || I18N.zh;
@@ -206,6 +214,97 @@
   function setText(id, text) {
     const el = document.getElementById(id);
     if (el) el.textContent = text;
+  }
+
+  /* Signature SVG Wavy Progress Bar (Material-You / instrument waveform style) */
+  function buildSinePath(totalWidth, period, amp, midY) {
+    const half = period / 2;
+    let d = `M 0 ${midY}`;
+    for (let x = 0; x < totalWidth; x += period) {
+      d += ` Q ${x + half / 2} ${midY - amp} ${x + half} ${midY}`;
+      d += ` Q ${x + half + half / 2} ${midY + amp} ${x + period} ${midY}`;
+    }
+    return d;
+  }
+
+  const waveBars = new Map();
+
+  function initWaveBars() {
+    const configs = [
+      { id: 'state-bar', width: 1200, period: 24, amp: 3.6 },
+      { id: 'b-kv', width: 480, period: 24, amp: 3.4 },
+      { id: 'b-ai', width: 480, period: 24, amp: 3.4 },
+      { id: 'b-ram', width: 480, period: 24, amp: 3.4 },
+    ];
+    configs.forEach(({ id, width, period, amp }) => {
+      const host = document.getElementById(id);
+      if (!host) return;
+      const h = 16;
+      const mid = h / 2;
+      const clipId = `clip-${id}`;
+
+      const svg = document.createElementNS(SVG_NS, 'svg');
+      svg.setAttribute('viewBox', `0 0 ${width} ${h}`);
+      svg.setAttribute('preserveAspectRatio', 'none');
+
+      const defs = document.createElementNS(SVG_NS, 'defs');
+      const clip = document.createElementNS(SVG_NS, 'clipPath');
+      clip.setAttribute('id', clipId);
+      const clipRect = document.createElementNS(SVG_NS, 'rect');
+      clipRect.setAttribute('x', '0');
+      clipRect.setAttribute('y', '0');
+      clipRect.setAttribute('width', '0');
+      clipRect.setAttribute('height', String(h));
+      clip.appendChild(clipRect);
+      defs.appendChild(clip);
+      svg.appendChild(defs);
+
+      // Subtle hairline track for remaining unfilled portion
+      const track = document.createElementNS(SVG_NS, 'line');
+      track.setAttribute('class', 'wave-track');
+      track.setAttribute('x1', '0');
+      track.setAttribute('y1', String(mid));
+      track.setAttribute('x2', String(width));
+      track.setAttribute('y2', String(mid));
+      svg.appendChild(track);
+
+      // Clipped sine wave for filled portion (+extra period so horizontal flow loops seamlessly)
+      const g = document.createElementNS(SVG_NS, 'g');
+      g.setAttribute('clip-path', `url(#${clipId})`);
+      const path = document.createElementNS(SVG_NS, 'path');
+      path.setAttribute('class', 'wave-path');
+      path.setAttribute('d', buildSinePath(width + period * 2, period, amp, mid));
+      g.appendChild(path);
+      svg.appendChild(g);
+
+      // Crisp endpoint marker dot
+      const dot = document.createElementNS(SVG_NS, 'circle');
+      dot.setAttribute('class', 'wave-dot');
+      dot.setAttribute('cx', '0');
+      dot.setAttribute('cy', String(mid));
+      dot.setAttribute('r', '3');
+      dot.setAttribute('opacity', '0');
+      svg.appendChild(dot);
+
+      host.replaceChildren(svg);
+      waveBars.set(id, { host, width, track, clipRect, dot });
+    });
+  }
+
+  function setWaveBar(id, pct, tone = 'green', flowing = false) {
+    const entry = waveBars.get(id);
+    if (!entry) return;
+    const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+    const fillX = (clamped / 100) * entry.width;
+    entry.clipRect.setAttribute('width', fillX.toFixed(1));
+    entry.track.setAttribute('x1', Math.min(entry.width, fillX + (clamped > 0 ? 6 : 0)).toFixed(1));
+    entry.dot.setAttribute('cx', Math.max(3, Math.min(entry.width - 3, fillX)).toFixed(1));
+    entry.dot.setAttribute('opacity', clamped > 0.5 && clamped < 99.5 ? '1' : '0');
+
+    entry.host.setAttribute('aria-valuenow', String(Math.round(clamped)));
+    entry.host.classList.toggle('amber', tone === 'amber');
+    entry.host.classList.toggle('red', tone === 'red');
+    entry.host.classList.toggle('flowing', Boolean(flowing) && clamped > 0);
   }
 
   function applyStaticCopy() {
@@ -234,45 +333,6 @@
     setText('hint-keys', d.hintKeys);
     setText('footer-right', d.footerRight);
     updatePauseButton();
-  }
-
-  function initSegBars() {
-    document.querySelectorAll('.seg-bar[data-segs]').forEach((bar) => {
-      const count = Number(bar.dataset.segs) || 30;
-      const frag = document.createDocumentFragment();
-      for (let i = 0; i < count; i++) {
-        const cell = document.createElement('span');
-        cell.className = 'seg-cell';
-        frag.appendChild(cell);
-      }
-      bar.replaceChildren(frag);
-    });
-  }
-
-  function setSegBar(id, pct, tone = 'green', indeterminate = false) {
-    const bar = document.getElementById(id);
-    if (!bar) return;
-    const cells = bar.children;
-    const n = cells.length;
-    if (!n) return;
-    const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
-    bar.setAttribute('aria-valuenow', String(Math.round(clamped)));
-
-    if (indeterminate) {
-      const span = Math.max(4, Math.floor(n * 0.14));
-      const head = pulsePhase % n;
-      for (let i = 0; i < n; i++) {
-        const dist = (i - head + n) % n;
-        cells[i].className = dist < span ? 'seg-cell pulse' : 'seg-cell';
-      }
-      return;
-    }
-
-    const filled = Math.round((clamped / 100) * n);
-    const onCls = tone === 'amber' ? 'seg-cell on amber' : (tone === 'red' ? 'seg-cell on red' : 'seg-cell on');
-    for (let i = 0; i < n; i++) {
-      cells[i].className = i < filled ? onCls : 'seg-cell';
-    }
   }
 
   function renderSpark(el, values, fixedMax) {
@@ -413,18 +473,9 @@
     tbody.replaceChildren(frag);
   }
 
-  const BACKEND_LABELS = {
-    vllm: 'vLLM',
-    sglang: 'SGLang',
-    llamacpp: 'llama.cpp',
-    strata: 'Strata',
-    ollama: 'Ollama',
-  };
-
   function render(data) {
     const d = t();
     lastData = data;
-    pulsePhase += 3;
     const engines = Array.isArray(data.engines) ? data.engines : [];
     renderTabs(engines);
 
@@ -469,7 +520,7 @@
       }
     }
 
-    // Model state strip
+    // Model state strip + flowing wave bar
     document.querySelectorAll('.st').forEach((el) => {
       const key = el.dataset.st;
       const label = d.states[key] || key;
@@ -478,47 +529,68 @@
       el.textContent = active ? `[${label}]` : label;
     });
 
+    const gpu = data.gpu || {};
     if (eng) {
       setText('state-meta', d.stateMeta(eng.running, eng.waiting, fmtNum(eng.gen_total), fmtNum(eng.prompt_total)));
       const isBusy = state === 'Generating' || state === 'Reading';
-      if (isBusy && eng.kv_pct < 2.0) {
-        setSegBar('state-bar', 0, 'green', true);
-      } else {
-        setSegBar('state-bar', eng.kv_pct, eng.kv_pct >= 85 ? 'amber' : 'green', false);
-      }
+      // State wave reflects live GPU compute activity while running (avoids duplicating bottom KV bar)
+      const wavePct = isBusy ? Math.max(12, Math.min(100, Number(gpu.util_pct || 0) || Number(eng.kv_pct || 0) || 100)) : 0;
+      setWaveBar('state-bar', wavePct, state === 'Queued' ? 'amber' : 'green', isBusy && !paused);
     } else {
       setText('state-meta', d.noEngineDesc);
-      setSegBar('state-bar', 0, 'green', false);
+      setWaveBar('state-bar', 0, 'green', false);
     }
 
-    // 8 Metric cards
+    // Tier 1: Hero Metrics
     const h = data.history || {};
     const eh = eng && eng.history ? eng.history : { gen_tps: [], prefill_tps: [], kv_pct: [] };
 
+    const speedEl = document.getElementById('v-speed');
     if (eng && eng.supports_tps === false) {
       setText('v-speed', '--');
+      setText('u-speed', '');
       setText('s-speed', d.noTpsBackend);
+      if (speedEl) speedEl.className = 'hero-val';
     } else {
-      setText('v-speed', `${Number(eng ? eng.gen_tps : 0).toFixed(1)} tok/s`);
+      const tpsVal = Number(eng ? eng.gen_tps : 0);
+      setText('v-speed', tpsVal.toFixed(1));
+      setText('u-speed', 'tok/s');
       setText(
         's-speed',
         d.speedSub(Number(eng ? eng.prefill_tps : 0).toFixed(1), Number((data.aggregate || {}).gen_tps || 0).toFixed(1))
       );
+      if (speedEl) speedEl.className = tpsVal > 0 ? 'hero-val accent' : 'hero-val';
     }
     renderSpark(document.getElementById('sp-speed'), eh.gen_tps, 0);
 
-    const gpu = data.gpu || {};
-    setText('v-gpu', gpu.available ? `${Math.round(gpu.util_pct || 0)} %` : d.na);
+    const gpuUtil = Math.round(gpu.util_pct || 0);
+    const gpuEl = document.getElementById('v-gpu');
+    if (gpu.available) {
+      setText('v-gpu', String(gpuUtil));
+      setText('u-gpu', '%');
+      if (gpuEl) gpuEl.className = gpuUtil >= 90 ? 'hero-val accent' : 'hero-val';
+    } else {
+      setText('v-gpu', d.na);
+      setText('u-gpu', '');
+      if (gpuEl) gpuEl.className = 'hero-val';
+    }
     setText('s-gpu', gpu.name || d.na);
     renderSpark(document.getElementById('sp-gpu'), h.gpu_util, 100);
 
     const mem = data.memory || {};
     const isUnified = mem.is_unified !== false;
     setText('t-mem', isUnified ? d.cards.mem : d.vramTitle);
+    const memPctEl = document.getElementById('v-mem-pct');
     if (!isUnified && mem.compute_gib != null && mem.compute_total_gib) {
+      const vpct = Math.round(mem.compute_pct || 0);
+      setText('v-mem-pct', String(vpct));
+      if (memPctEl) memPctEl.className = vpct >= 90 ? 'hero-val amber' : 'hero-val';
       setText('v-mem', `${Number(mem.compute_gib).toFixed(1)} / ${Number(mem.compute_total_gib).toFixed(0)} GiB`);
       setText('s-mem', `${gpu.compute_procs || 0} CUDA procs`);
     } else {
+      const rpct = Math.round(mem.pct || 0);
+      setText('v-mem-pct', String(rpct));
+      if (memPctEl) memPctEl.className = rpct >= 90 ? 'hero-val amber' : 'hero-val';
       setText('v-mem', `${Number(mem.used_gib || 0).toFixed(1)} / ${Number(mem.total_gib || 0).toFixed(0)} GiB`);
       setText(
         's-mem',
@@ -529,11 +601,10 @@
     }
     renderSpark(document.getElementById('sp-mem'), h.mem_pct, 100);
 
+    // Tier 2: Secondary Metrics
     const temp = gpu.temp_c;
     const spTemp = document.getElementById('sp-temp');
-    if (spTemp) {
-      spTemp.className = 'spark ' + (temp != null && temp >= 80 ? 'red' : 'amber');
-    }
+    if (spTemp) spTemp.className = 'spark ' + (temp != null && temp >= 80 ? 'red' : 'amber');
     setText('v-temp', temp != null ? `${Math.round(temp)} °C` : d.na);
     setText('s-temp', gpu.clock_sm_mhz ? d.tempSub(gpu.clock_sm_mhz) : (gpu.name || d.na));
     renderSpark(spTemp, h.gpu_temp, 95);
@@ -566,7 +637,7 @@
 
     const cpu = data.cpu || {};
     setText('v-cpu', `${Math.round(cpu.pct || 0)} %`);
-    setText('s-cpu', d.cpuSub(cpu.cores || 20, data.host || 'gb10'));
+    setText('s-cpu', d.cpuSub(cpu.cores || 20, data.host || 'linux'));
     renderSpark(document.getElementById('sp-cpu'), h.cpu_pct, 100);
 
     const disk = data.disk || {};
@@ -574,32 +645,38 @@
     setText('s-disk', d.diskSub(Number(disk.write_mibs || 0).toFixed(1)));
     renderSpark(document.getElementById('sp-disk'), h.disk_total, 0);
 
-    // Bottom left segmented bars
+    // Bottom left wavy progress bars with bold percentage callouts
     const kvPct = eng ? Number(eng.kv_pct || 0) : 0;
-    setText('b-kv-text', d.barKvText(kvPct.toFixed(1), eng ? eng.running : 0));
-    setSegBar('b-kv', kvPct, kvPct >= 85 ? 'amber' : 'green', false);
+    const kvPctEl = document.getElementById('bp-kv');
+    setText('bp-kv', `${kvPct.toFixed(1)}%`);
+    if (kvPctEl) kvPctEl.className = kvPct >= 85 ? 'bar-pct amber' : 'bar-pct accent';
+    setText('b-kv-text', d.barKvMeta(eng ? eng.running : 0));
+    setWaveBar('b-kv', kvPct, kvPct >= 85 ? 'amber' : 'green', false);
 
     setText('bn-ai', isUnified ? d.bars.ai : d.barVram);
     if (mem.compute_gib != null && mem.compute_pct != null) {
       const denom = mem.compute_total_gib || mem.total_gib || 0;
+      const cp = Number(mem.compute_pct);
+      setText('bp-ai', `${cp.toFixed(0)}%`);
       setText(
         'b-ai-text',
         isUnified
-          ? d.barAiText(Number(mem.compute_gib).toFixed(1), Number(denom).toFixed(1), Number(mem.compute_pct).toFixed(0))
-          : d.barVramText(Number(mem.compute_gib).toFixed(1), Number(denom).toFixed(1), Number(mem.compute_pct).toFixed(0))
+          ? d.barAiMeta(Number(mem.compute_gib).toFixed(1), Number(denom).toFixed(1))
+          : d.barVramMeta(Number(mem.compute_gib).toFixed(1), Number(denom).toFixed(1))
       );
-      setSegBar('b-ai', mem.compute_pct, 'green', false);
+      setWaveBar('b-ai', cp, cp >= 90 ? 'amber' : 'green', false);
     } else {
-      setText('b-ai-text', d.na);
-      setSegBar('b-ai', 0, 'green', false);
+      setText('bp-ai', d.na);
+      setText('b-ai-text', '');
+      setWaveBar('b-ai', 0, 'green', false);
     }
 
     const ramPct = Number(mem.pct || 0);
-    setText(
-      'b-ram-text',
-      d.barRamText(Number(mem.used_gib || 0).toFixed(1), Number(mem.total_gib || 0).toFixed(1), ramPct.toFixed(0))
-    );
-    setSegBar('b-ram', ramPct, ramPct >= 90 ? 'amber' : 'green', false);
+    const ramPctEl = document.getElementById('bp-ram');
+    setText('bp-ram', `${ramPct.toFixed(0)}%`);
+    if (ramPctEl) ramPctEl.className = ramPct >= 90 ? 'bar-pct amber' : 'bar-pct';
+    setText('b-ram-text', d.barRamMeta(Number(mem.used_gib || 0).toFixed(1), Number(mem.total_gib || 0).toFixed(1)));
+    setWaveBar('b-ram', ramPct, ramPct >= 90 ? 'amber' : 'green', false);
 
     renderTable(engines, Array.isArray(data.recent_bursts) ? data.recent_bursts : []);
   }
@@ -665,7 +742,7 @@
     if (lastData) render(lastData);
   }
 
-  initSegBars();
+  initWaveBars();
   applyStaticCopy();
   document.getElementById('btn-pause').addEventListener('click', togglePause);
   document.getElementById('btn-refresh').addEventListener('click', manualRefresh);
