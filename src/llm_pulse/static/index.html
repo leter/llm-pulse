@@ -411,32 +411,65 @@
     .spark {
       display: flex;
       align-items: flex-end;
-      gap: 2.5px;
-      height: 28px;
+      gap: 3px;
+      height: 30px;
       margin-top: 12px;
     }
 
     .card.hero .spark {
-      height: 32px;
+      height: 34px;
       margin-top: 14px;
     }
 
-    .spark-bar {
+    /* Bounded 0-100% slot: crisp hollow outline showing unused capacity up to 100% */
+    .spark-slot {
       flex: 1;
-      min-height: 2px;
+      height: 100%;
+      display: flex;
+      align-items: flex-end;
+      border-radius: 2px;
+      overflow: hidden;
+    }
+
+    .spark.bounded .spark-slot {
+      border: 1px solid #2c3b47;
+      background: transparent;
+    }
+
+    .spark-fill {
+      width: 100%;
+      min-height: 0;
       border-radius: 1.5px 1.5px 0.5px 0.5px;
       background: var(--green);
-      opacity: 0.92;
       transition: height 220ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms ease;
     }
 
-    .spark-bar.zero {
-      background: var(--cell-off);
-      opacity: 1;
+    .spark.bounded .spark-fill {
+      border-radius: 0;
     }
 
-    .spark.amber .spark-bar:not(.zero) { background: var(--amber); }
-    .spark.red .spark-bar:not(.zero) { background: var(--red); }
+    .spark-fill.zero {
+      background: var(--cell-off);
+      height: 2px;
+    }
+
+    .spark.bounded .spark-fill.zero {
+      background: transparent;
+      height: 0;
+    }
+
+    .spark.amber .spark-fill:not(.zero) { background: var(--amber); }
+    .spark.red .spark-fill:not(.zero) { background: var(--red); }
+
+    .card-meta-tag {
+      position: absolute;
+      top: -9px;
+      right: 12px;
+      background: var(--shell);
+      padding: 0 6px;
+      font-size: 12px;
+      color: var(--dim);
+    }
 
     /* Sleek 1-row Token Usage Ledger Strip */
     .usage-strip {
@@ -791,6 +824,7 @@
       <section class="hero-grid" aria-label="核心实时指标">
         <article class="card hero">
           <span class="card-title" id="t-speed">生成速度</span>
+          <span class="card-meta-tag" id="m-speed">近 28s</span>
           <div>
             <div class="hero-num-row">
               <span class="hero-val accent" id="v-speed">0.0</span>
@@ -803,6 +837,7 @@
 
         <article class="card hero">
           <span class="card-title" id="t-gpu">GPU 负载</span>
+          <span class="card-meta-tag" id="m-gpu">0–100% · 28s</span>
           <div>
             <div class="hero-num-row">
               <span class="hero-val" id="v-gpu">0</span>
@@ -810,11 +845,12 @@
             </div>
             <div class="card-sub" id="s-gpu">NVIDIA GB10</div>
           </div>
-          <div class="spark" id="sp-gpu"></div>
+          <div class="spark bounded" id="sp-gpu"></div>
         </article>
 
         <article class="card hero">
           <span class="card-title" id="t-mem">统一内存</span>
+          <span class="card-meta-tag" id="m-mem">0–100% · 28s</span>
           <div>
             <div class="hero-num-row">
               <span class="hero-val" id="v-mem-pct">0</span>
@@ -823,7 +859,7 @@
             </div>
             <div class="card-sub" id="s-mem">GPU 分配 --</div>
           </div>
-          <div class="spark" id="sp-mem"></div>
+          <div class="spark bounded" id="sp-mem"></div>
         </article>
       </section>
 
@@ -835,7 +871,7 @@
             <div class="card-val" id="v-temp">-- °C</div>
             <div class="card-sub" id="s-temp">核心频率 -- MHz</div>
           </div>
-          <div class="spark amber" id="sp-temp"></div>
+          <div class="spark bounded amber" id="sp-temp"></div>
         </article>
 
         <article class="card">
@@ -844,7 +880,7 @@
             <div class="card-val" id="v-power">-- W</div>
             <div class="card-sub" id="s-power">统一内存架构</div>
           </div>
-          <div class="spark" id="sp-power"></div>
+          <div class="spark bounded" id="sp-power"></div>
         </article>
 
         <article class="card">
@@ -853,7 +889,7 @@
             <div class="card-val" id="v-cache">--</div>
             <div class="card-sub" id="s-cache">累计前缀缓存统计</div>
           </div>
-          <div class="spark" id="sp-kv"></div>
+          <div class="spark bounded" id="sp-kv"></div>
         </article>
 
         <article class="card">
@@ -862,7 +898,7 @@
             <div class="card-val" id="v-cpu">0 %</div>
             <div class="card-sub" id="s-cpu">20 核心</div>
           </div>
-          <div class="spark" id="sp-cpu"></div>
+          <div class="spark bounded" id="sp-cpu"></div>
         </article>
 
         <article class="card">

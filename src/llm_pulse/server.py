@@ -60,6 +60,7 @@ def _parse_float_env(name: str, fallback_name: str, default: float, lo: float, h
 POLL_INTERVAL = _parse_float_env("LLM_PULSE_POLL_INTERVAL", "MONITOR_POLL_INTERVAL", 1.0, 0.25, 60.0)
 DISCOVERY_INTERVAL = _parse_float_env("LLM_PULSE_DISCOVERY_INTERVAL", "MONITOR_DISCOVERY_INTERVAL", 5.0, 2.0, 120.0)
 NEGATIVE_CACHE_TTL = 60.0
+AUTH_NEGATIVE_CACHE_TTL = 3600.0  # avoid spamming 401 logs on auth-protected gateways like LiteLLM
 HISTORY_LEN = 28
 MAX_METRICS_BYTES = 4 * 1024 * 1024
 MAX_CONCURRENT_REQUESTS = 16
@@ -561,12 +562,17 @@ def scrape_ollama(opener: urllib.request.OpenerDirector, url: str) -> dict[str, 
     }
 
 
-def probe_endpoint(opener: urllib.request.OpenerDirector, url: str) -> tuple[str, dict[str, Any]] | None:
-    """Identify whether a local/remote URL hosts a supported LLM server."""
+def probe_endpoint(opener: urllib.request.OpenerDirector, url: str) -> tuple[str, dict[str, Any]] | str | None:
+    """Identify whether a local/remote URL hosts a supported LLM server.
+
+    Returns (backend, parsed), 'auth_rejected' on 401/403 (to cache longer), or None.
+    """
     res = _http_get_ex(opener, f"{url}/metrics", accept="text/plain", timeout=0.35)
     # Non-HTTP binary socket (e.g. ZMQ/TLS/database) timed out or refused: don't probe further paths
     if res is None or res == "timeout":
         return None
+    if isinstance(res, tuple) and res[0] in (401, 403):
+        return "auth_rejected"
     if isinstance(res, tuple) and res[0] == 200:
         text = res[2].decode("utf-8", errors="replace")
         for parser in (parse_vllm_text, parse_sglang_text, parse_llamacpp_text):
@@ -1148,7 +1154,10 @@ class TelemetryCollector:
             if len(self._discovered) >= MAX_DISCOVERED_ENGINES:
                 break
             found = probe_endpoint(self._opener, url)
-            if found is None:
+            if found == "auth_rejected":
+                self._neg_cache[url] = now_mono + AUTH_NEGATIVE_CACHE_TTL
+                continue
+            if found is None or not isinstance(found, tuple):
                 self._neg_cache[url] = now_mono + NEGATIVE_CACHE_TTL
                 continue
             backend, parsed = found
@@ -1196,6 +1205,8 @@ class TelemetryCollector:
                 "model": burst["model"],
                 "engine_id": burst["engine_id"],
                 "status": status,
+                "concurrency": int(burst.get("peak_running", 1)),
+                "peak_concurrency": int(burst.get("peak_running", 1)),
                 "prompt": int(round(burst["prompt"])),
                 "reused": int(round(min(burst["reused"], burst["prompt"]))),
                 "output": int(round(burst["output"])),
@@ -1404,12 +1415,16 @@ class TelemetryCollector:
                             "min_dur": engine_dt,
                             "model": model_name,
                             "engine_id": eid,
+                            "running": max(1, running),
+                            "peak_running": max(1, running),
                             "prompt": 0.0,
                             "reused": 0.0,
                             "output": 0.0,
                         }
                         self._active_burst[eid] = burst
                     burst["last_active_mono"] = scrape_mono
+                    burst["running"] = max(1, running) if running > 0 else burst.get("running", 1)
+                    burst["peak_running"] = max(burst.get("peak_running", 1), running)
                     burst["prompt"] += d_prompt
                     burst["reused"] += d_pfx_h
                     burst["output"] += d_gen
@@ -1461,6 +1476,8 @@ class TelemetryCollector:
                     "model": burst["model"],
                     "engine_id": burst["engine_id"],
                     "status": "Live",
+                    "concurrency": int(burst.get("running", 1)),
+                    "peak_concurrency": int(burst.get("peak_running", 1)),
                     "prompt": int(round(burst["prompt"])),
                     "reused": int(round(min(burst["reused"], burst["prompt"]))),
                     "output": int(round(burst["output"])),

@@ -761,7 +761,9 @@ def build_view(
             rtbl.add_column(col, justify=just, style=TEXT, header_style=DIM, no_wrap=True)
         for r in recent[:max_rows]:
             raw_st = clean(r.get("status"), 8)
-            st_disp = c["burst_st"].get(raw_st, raw_st)
+            base_disp = c["burst_st"].get(raw_st, raw_st)
+            conc = int(r.get("concurrency") or 1)
+            st_disp = f"{base_disp}×{conc}" if conc > 1 else base_disp
             st_style = f"bold {AMBER}" if raw_st == "Live" else (GREEN if raw_st == "Done" else RED)
             rtbl.add_row(
                 Text(clean(r.get("time"), 10), style=TEXT),

@@ -77,6 +77,9 @@
       barAiMeta: (used, total) => `${used} / ${total} GiB（共享内存）`,
       barVramMeta: (used, total) => `${used} / ${total} GiB`,
       barRamMeta: (used, total) => `${used} / ${total} GiB`,
+      speedMeta: (peak) => (peak > 0 ? `峰值 ${peak} · 近 28s` : '近 28s'),
+      pctMeta: '0–100% · 28s',
+      tipAgo: (s, val, unit) => (s === 0 ? `此刻 · ${val}${unit}` : `${s}秒前 · ${val}${unit}`),
       tblBurstsTitle: '最近推理记录',
       tblBurstsSub: (n) => `采样估算吞吐 · ${n} 个引擎在线`,
       tblBurstsCols: ['时间', '模型', '状态', '输入', '缓存复用', '输出', '速度', '耗时'],
@@ -178,6 +181,9 @@
       barAiMeta: (used, total) => `${used} / ${total} GiB (shared)`,
       barVramMeta: (used, total) => `${used} / ${total} GiB`,
       barRamMeta: (used, total) => `${used} / ${total} GiB`,
+      speedMeta: (peak) => (peak > 0 ? `peak ${peak} · 28s` : 'last 28s'),
+      pctMeta: '0–100% · 28s',
+      tipAgo: (s, val, unit) => (s === 0 ? `now · ${val}${unit}` : `${s}s ago · ${val}${unit}`),
       tblBurstsTitle: 'Recent Bursts',
       tblBurstsSub: (n) => `sampled estimate · ${n} engines online`,
       tblBurstsCols: ['TIME', 'MODEL', 'STATUS', 'PROMPT', 'REUSED', 'OUTPUT', 'TOK/S', 'DUR'],
@@ -387,30 +393,46 @@
     updatePauseButton();
   }
 
-  function renderSpark(el, values, fixedMax) {
+  function renderSpark(el, values, fixedMax, unit = '') {
     if (!el) return;
+    const d = t();
     const arr = Array.isArray(values) && values.length ? values : Array(28).fill(0);
     const maxVal = fixedMax || Math.max(1, ...arr);
+    const isBounded = el.classList.contains('bounded');
     if (el.childElementCount !== arr.length) {
       const frag = document.createDocumentFragment();
       for (let i = 0; i < arr.length; i++) {
-        const s = document.createElement('span');
-        s.className = 'spark-bar zero';
-        frag.appendChild(s);
+        const slot = document.createElement('span');
+        slot.className = 'spark-slot';
+        const fill = document.createElement('span');
+        fill.className = 'spark-fill zero';
+        slot.appendChild(fill);
+        frag.appendChild(slot);
       }
       el.replaceChildren(frag);
     }
-    const bars = el.children;
-    for (let i = 0; i < arr.length; i++) {
+    const slots = el.children;
+    const n = arr.length;
+    for (let i = 0; i < n; i++) {
       const v = Number(arr[i]) || 0;
-      const bar = bars[i];
+      const slot = slots[i];
+      const fill = slot.firstElementChild;
+      const ago = n - 1 - i;
+      const disp = unit === '%' || unit === ' °C' ? Math.round(v) : v.toFixed(1);
+      slot.title = d.tipAgo(ago, disp, unit);
+      // Subtle left-to-right recency fade (older slightly dimmer, latest full brightness)
+      const alpha = (0.45 + (0.55 * (i + 1)) / n).toFixed(2);
       if (v <= 0) {
-        bar.classList.add('zero');
-        bar.style.height = '2px';
+        fill.classList.add('zero');
+        fill.style.height = isBounded ? '0%' : '2px';
+        fill.style.opacity = '1';
       } else {
-        bar.classList.remove('zero');
-        const pct = Math.max(10, Math.min(100, (v / maxVal) * 100));
-        bar.style.height = pct.toFixed(0) + '%';
+        fill.classList.remove('zero');
+        const pct = isBounded
+          ? Math.max(4, Math.min(100, (v / maxVal) * 100))
+          : Math.max(10, Math.min(100, (v / maxVal) * 100));
+        fill.style.height = pct.toFixed(0) + '%';
+        fill.style.opacity = alpha;
       }
     }
   }
@@ -562,7 +584,9 @@
         const stCls =
           r.status === 'Live' ? 'st-live' :
           r.status === 'Done' ? 'st-done' : 'st-warn';
-        const stLabel = d.burstStatus[r.status] || String(r.status || '--');
+        const baseSt = d.burstStatus[r.status] || String(r.status || '--');
+        const conc = Number(r.concurrency || 1);
+        const stLabel = conc > 1 ? `${baseSt} ×${conc}` : baseSt;
         appendCell(tr, String(r.time || '--'));
         appendCell(tr, String(r.model || '--'));
         appendCell(tr, stLabel, stCls);
@@ -685,7 +709,11 @@
       );
       if (speedEl) speedEl.className = tpsVal > 0 ? 'hero-val accent' : 'hero-val';
     }
-    renderSpark(document.getElementById('sp-speed'), eh.gen_tps, 0);
+    const speedPeak = eh.gen_tps && eh.gen_tps.length ? Math.max(0, ...eh.gen_tps.map(Number)) : 0;
+    setText('m-speed', d.speedMeta(speedPeak > 0 ? speedPeak.toFixed(1) : 0));
+    setText('m-gpu', d.pctMeta);
+    setText('m-mem', d.pctMeta);
+    renderSpark(document.getElementById('sp-speed'), eh.gen_tps, 0, ' tok/s');
 
     const gpuUtil = Math.round(gpu.util_pct || 0);
     const gpuEl = document.getElementById('v-gpu');
@@ -699,7 +727,7 @@
       if (gpuEl) gpuEl.className = 'hero-val';
     }
     setText('s-gpu', gpu.name || d.na);
-    renderSpark(document.getElementById('sp-gpu'), h.gpu_util, 100);
+    renderSpark(document.getElementById('sp-gpu'), h.gpu_util, 100, '%');
 
     const mem = data.memory || {};
     const isUnified = mem.is_unified !== false;
@@ -723,15 +751,15 @@
           : d.memSubAvail(Number(mem.avail_gib || 0).toFixed(1))
       );
     }
-    renderSpark(document.getElementById('sp-mem'), h.mem_pct, 100);
+    renderSpark(document.getElementById('sp-mem'), h.mem_pct, 100, '%');
 
     // Tier 2: Secondary Metrics
     const temp = gpu.temp_c;
     const spTemp = document.getElementById('sp-temp');
-    if (spTemp) spTemp.className = 'spark ' + (temp != null && temp >= 80 ? 'red' : 'amber');
+    if (spTemp) spTemp.className = 'spark bounded ' + (temp != null && temp >= 80 ? 'red' : 'amber');
     setText('v-temp', temp != null ? `${Math.round(temp)} °C` : d.na);
     setText('s-temp', gpu.clock_sm_mhz ? d.tempSub(gpu.clock_sm_mhz) : (gpu.name || d.na));
-    renderSpark(spTemp, h.gpu_temp, 95);
+    renderSpark(spTemp, h.gpu_temp, 95, ' °C');
 
     setText('v-power', gpu.power_w != null ? `${Number(gpu.power_w).toFixed(1)} W` : d.na);
     setText(
@@ -740,7 +768,7 @@
         ? d.powerSubLimit(Math.round(gpu.power_limit_w))
         : (isUnified ? d.powerSubUnified : d.powerSubDefault)
     );
-    renderSpark(document.getElementById('sp-power'), h.gpu_power, gpu.power_limit_w || 140);
+    renderSpark(document.getElementById('sp-power'), h.gpu_power, gpu.power_limit_w || 140, ' W');
 
     if (eng) {
       const hitText = eng.prefix_queries > 0
@@ -757,17 +785,17 @@
       setText('v-cache', '--');
       setText('s-cache', d.cacheNone);
     }
-    renderSpark(document.getElementById('sp-kv'), eh.kv_pct, 100);
+    renderSpark(document.getElementById('sp-kv'), eh.kv_pct, 100, '%');
 
     const cpu = data.cpu || {};
     setText('v-cpu', `${Math.round(cpu.pct || 0)} %`);
     setText('s-cpu', d.cpuSub(cpu.cores || 20, data.host || 'linux'));
-    renderSpark(document.getElementById('sp-cpu'), h.cpu_pct, 100);
+    renderSpark(document.getElementById('sp-cpu'), h.cpu_pct, 100, '%');
 
     const disk = data.disk || {};
     setText('v-disk', `${Number(disk.read_mibs || 0).toFixed(1)} MiB/s`);
     setText('s-disk', d.diskSub(Number(disk.write_mibs || 0).toFixed(1)));
-    renderSpark(document.getElementById('sp-disk'), h.disk_total, 0);
+    renderSpark(document.getElementById('sp-disk'), h.disk_total, 0, ' MiB/s');
 
     // Bottom left wavy progress bars with bold percentage callouts
     const kvPct = eng ? Number(eng.kv_pct || 0) : 0;
