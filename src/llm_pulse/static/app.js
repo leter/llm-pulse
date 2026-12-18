@@ -89,10 +89,28 @@
       tblEnginesTitle: '在线引擎',
       tblEnginesSub: '发请求后自动切换为最近推理记录',
       tblEnginesCols: ['模型', '端口', '状态', '速度', '累计输入', '累计输出', 'KV 占比'],
+      tblUsageTitle: '周期 Token 明细',
+      tblUsageCols: ['模型', '输入', '缓存复用', '输出', '总计'],
+      tblUsageEmpty: '该周期暂无记录（新推理请求会自动按小时落盘累计）',
+      tblTabLive: '实时',
+      tblTabModels: '按模型统计',
+      usageTitle: 'Token 累计',
+      periods: {
+        today: '今日',
+        yesterday: '昨日',
+        '7d': '7天',
+        '30d': '30天',
+        all: '全部',
+        custom: '自定义',
+      },
+      ukTotal: '总计',
+      ukOut: '输出',
+      ukIn: '输入',
+      ukCached: '缓存复用',
       btnPause: 'Space 暂停',
       btnResume: 'Space 继续',
       btnRefresh: 'r 立即刷新',
-      hintKeys: 'L 切换语言 · 1–3 切换模型',
+      hintKeys: 'T 切周期 · M 切明细 · L 切语言 · 1–3 切模型',
       footerRight: '只读监控 · 1秒刷新 · 终端命令: llm-pulse tui',
       na: '不可用',
     },
@@ -172,10 +190,28 @@
       tblEnginesTitle: 'Active Engines',
       tblEnginesSub: 'switches to recent bursts on traffic',
       tblEnginesCols: ['MODEL', 'PORT', 'STATE', 'TOK/S', 'PROMPT', 'OUTPUT', 'KV'],
+      tblUsageTitle: 'Usage by Model',
+      tblUsageCols: ['MODEL', 'PROMPT', 'CACHED', 'OUTPUT', 'TOTAL'],
+      tblUsageEmpty: 'No recorded tokens in this period yet',
+      tblTabLive: 'Live',
+      tblTabModels: 'By Model',
+      usageTitle: 'Token Usage',
+      periods: {
+        today: 'Today',
+        yesterday: 'Yesterday',
+        '7d': '7D',
+        '30d': '30D',
+        all: 'All',
+        custom: 'Custom',
+      },
+      ukTotal: 'Total',
+      ukOut: 'Out',
+      ukIn: 'In',
+      ukCached: 'Cached',
       btnPause: 'Space Pause',
       btnResume: 'Space Resume',
       btnRefresh: 'r Refresh',
-      hintKeys: 'L Language · 1–3 Switch model',
+      hintKeys: 'T Period · M Breakdown · L Lang · 1–3 Model',
       footerRight: 'Read-only · 1s poll · Terminal: llm-pulse tui',
       na: 'N/A',
     },
@@ -193,8 +229,13 @@
     return 'zh';
   }
 
+  const PERIOD_ORDER = ['today', 'yesterday', '7d', '30d', 'all'];
   let lang = loadLang();
   let selectedId = null;
+  let selectedPeriod = 'today';
+  let tableMode = 'live'; // 'live' | 'models'
+  let customUsageData = null;
+  let customFetchSeq = 0;
   let paused = false;
   let lastData = null;
   let inFlight = false;
@@ -329,6 +370,17 @@
     setText('bn-kv', d.bars.kv);
     setText('bn-ai', d.bars.ai);
     setText('bn-ram', d.bars.ram);
+    setText('lbl-usage-title', d.usageTitle);
+    setText('uk-total', d.ukTotal);
+    setText('uk-out', d.ukOut);
+    setText('uk-in', d.ukIn);
+    setText('uk-cached', d.ukCached);
+    setText('tbl-tab-live', d.tblTabLive);
+    setText('tbl-tab-models', d.tblTabModels);
+    document.querySelectorAll('#period-pills .pill').forEach((btn) => {
+      const p = btn.dataset.period;
+      if (p && d.periods[p]) btn.textContent = d.periods[p];
+    });
     setText('btn-refresh', d.btnRefresh);
     setText('hint-keys', d.hintKeys);
     setText('footer-right', d.footerRight);
@@ -423,11 +475,83 @@
     tr.appendChild(td);
   }
 
-  function renderTable(engines, recent) {
+  function activeUsageView(data) {
+    if (selectedPeriod === 'custom' && customUsageData) {
+      return {
+        totals: customUsageData.totals || { prompt: 0, cached: 0, output: 0, total: 0 },
+        byModel: Array.isArray(customUsageData.by_model) ? customUsageData.by_model : [],
+        rangeLabel: `${customUsageData.start_day || '...'} ~ ${customUsageData.end_day || '...'}`,
+      };
+    }
+    const usage = (data && data.usage) || {};
+    const periods = usage.periods || {};
+    const byModelMap = usage.by_model || {};
+    const p = periods[selectedPeriod] || { prompt: 0, cached: 0, output: 0, total: 0 };
+    const rangeLabel = p.start_day && p.end_day
+      ? (p.start_day === p.end_day ? p.start_day : `${p.start_day} ~ ${p.end_day}`)
+      : (t().periods[selectedPeriod] || selectedPeriod);
+    return {
+      totals: p,
+      byModel: Array.isArray(byModelMap[selectedPeriod]) ? byModelMap[selectedPeriod] : [],
+      rangeLabel,
+    };
+  }
+
+  function renderUsageStrip(data) {
+    document.querySelectorAll('#period-pills .pill').forEach((btn) => {
+      const active = btn.dataset.period === selectedPeriod;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    const cr = document.getElementById('custom-range');
+    if (cr) cr.classList.toggle('open', selectedPeriod === 'custom');
+
+    const view = activeUsageView(data);
+    const tot = view.totals || {};
+    setText('uv-total', fmtNum(tot.total || 0));
+    setText('uv-out', fmtNum(tot.output || 0));
+    setText('uv-in', fmtNum(tot.prompt || 0));
+    setText('uv-cached', fmtNum(tot.cached || 0));
+  }
+
+  function renderTable(engines, recent, data) {
     const d = t();
     const tbody = document.getElementById('tbl-body');
     if (!tbody) return;
     const frag = document.createDocumentFragment();
+
+    const btnLive = document.getElementById('tbl-tab-live');
+    const btnModels = document.getElementById('tbl-tab-models');
+    if (btnLive) btnLive.classList.toggle('active', tableMode === 'live');
+    if (btnModels) btnModels.classList.toggle('active', tableMode === 'models');
+
+    if (tableMode === 'models') {
+      const view = activeUsageView(data);
+      setText('tbl-title', d.tblUsageTitle);
+      setText('tbl-sub', `${d.periods[selectedPeriod] || selectedPeriod} · ${view.rangeLabel}`);
+      buildTableHead(d.tblUsageCols);
+      if (view.byModel.length === 0) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 5;
+        td.className = 'st-idle';
+        td.textContent = d.tblUsageEmpty;
+        tr.appendChild(td);
+        frag.appendChild(tr);
+      } else {
+        view.byModel.slice(0, 6).forEach((m) => {
+          const tr = document.createElement('tr');
+          appendCell(tr, String(m.model || '--'));
+          appendCell(tr, fmtNum(m.prompt));
+          appendCell(tr, fmtNum(m.cached));
+          appendCell(tr, fmtNum(m.output), 'st-done');
+          appendCell(tr, fmtNum(m.total));
+          frag.appendChild(tr);
+        });
+      }
+      tbody.replaceChildren(frag);
+      return;
+    }
 
     if (recent.length > 0) {
       setText('tbl-title', d.tblBurstsTitle);
@@ -678,7 +802,8 @@
     setText('b-ram-text', d.barRamMeta(Number(mem.used_gib || 0).toFixed(1), Number(mem.total_gib || 0).toFixed(1)));
     setWaveBar('b-ram', ramPct, ramPct >= 90 ? 'amber' : 'green', false);
 
-    renderTable(engines, Array.isArray(data.recent_bursts) ? data.recent_bursts : []);
+    renderUsageStrip(data);
+    renderTable(engines, Array.isArray(data.recent_bursts) ? data.recent_bursts : [], data);
   }
 
   async function poll(force = false) {
@@ -742,11 +867,62 @@
     if (lastData) render(lastData);
   }
 
+  async function fetchCustomUsage() {
+    const f = document.getElementById('date-from');
+    const to = document.getElementById('date-to');
+    if (!f || !to || !f.value || !to.value) return;
+    if (f.value > to.value) return;
+    const seq = ++customFetchSeq;
+    try {
+      const res = await fetch(
+        `/api/usage?from=${encodeURIComponent(f.value)}&to=${encodeURIComponent(to.value)}`,
+        { cache: 'no-store' }
+      );
+      if (!res.ok) return;
+      const json = await res.json();
+      if (seq === customFetchSeq) {
+        customUsageData = json;
+        if (lastData) render(lastData);
+      }
+    } catch (_e) {
+      // keep previous display
+    }
+  }
+
+  function selectPeriod(p) {
+    selectedPeriod = p;
+    if (p === 'custom') {
+      const f = document.getElementById('date-from');
+      const to = document.getElementById('date-to');
+      const todayStr = (lastData && lastData.usage && lastData.usage.today_day) || new Date().toISOString().slice(0, 10);
+      if (f && !f.value) f.value = todayStr;
+      if (to && !to.value) to.value = todayStr;
+      fetchCustomUsage();
+    }
+    if (lastData) render(lastData);
+  }
+
+  function cyclePeriod() {
+    const idx = PERIOD_ORDER.indexOf(selectedPeriod);
+    selectPeriod(PERIOD_ORDER[(idx + 1) % PERIOD_ORDER.length]);
+  }
+
   initWaveBars();
   applyStaticCopy();
   document.getElementById('btn-pause').addEventListener('click', togglePause);
   document.getElementById('btn-refresh').addEventListener('click', manualRefresh);
   document.getElementById('btn-lang').addEventListener('click', toggleLang);
+  document.querySelectorAll('#period-pills .pill').forEach((btn) => {
+    btn.addEventListener('click', () => selectPeriod(btn.dataset.period));
+  });
+  const dateFrom = document.getElementById('date-from');
+  const dateTo = document.getElementById('date-to');
+  if (dateFrom) dateFrom.addEventListener('change', fetchCustomUsage);
+  if (dateTo) dateTo.addEventListener('change', fetchCustomUsage);
+  const tblLiveBtn = document.getElementById('tbl-tab-live');
+  const tblModelsBtn = document.getElementById('tbl-tab-models');
+  if (tblLiveBtn) tblLiveBtn.addEventListener('click', () => { tableMode = 'live'; if (lastData) render(lastData); });
+  if (tblModelsBtn) tblModelsBtn.addEventListener('click', () => { tableMode = 'models'; if (lastData) render(lastData); });
 
   document.addEventListener('keydown', (e) => {
     if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
@@ -759,6 +935,13 @@
     } else if (e.key === 'l' || e.key === 'L') {
       e.preventDefault();
       toggleLang();
+    } else if (e.key === 't' || e.key === 'T') {
+      e.preventDefault();
+      cyclePeriod();
+    } else if (e.key === 'm' || e.key === 'M') {
+      e.preventDefault();
+      tableMode = tableMode === 'live' ? 'models' : 'live';
+      if (lastData) render(lastData);
     } else if (e.key >= '1' && e.key <= '9' && lastData && Array.isArray(lastData.engines)) {
       const idx = Number(e.key) - 1;
       if (lastData.engines[idx]) {

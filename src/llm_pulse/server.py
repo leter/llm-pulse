@@ -23,6 +23,7 @@ import math
 import os
 import re
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -30,7 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -123,6 +124,17 @@ ALLOWED_FONTS = {
     "jetbrains-mono-latin.woff2",
     "jetbrains-mono-latin-ext.woff2",
 }
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+USAGE_FLUSH_INTERVAL_S = 10.0
+
+
+def _default_usage_db_path() -> Path:
+    custom = os.environ.get("LLM_PULSE_DATA_DIR", os.environ.get("MONITOR_DATA_DIR", "")).strip()
+    if custom:
+        return Path(custom).expanduser() / "usage.db"
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    return base / "llm-pulse" / "usage.db"
 
 CSP_HEADER = (
     "default-src 'self'; "
@@ -796,10 +808,273 @@ class NvmlReader:
         }
 
 
+class UsageStore:
+    """Crash-safe SQLite hourly token usage ledger with in-memory live overlay.
+
+    Records verified positive token deltas per (day, hour, model, backend) in local
+    time, flushes to SQLite every ~10s and on close(), and merges unflushed deltas
+    into queries so Today / Yesterday / 7d / 30d / All / Custom ranges stay live
+    with minimal disk writes.
+    """
+
+    def __init__(self, db_path: Path | None = None) -> None:
+        self._lock = threading.Lock()
+        self._db_path = db_path if db_path is not None else _default_usage_db_path()
+        self._pending: dict[tuple[str, int, str, str], list[int]] = {}
+        self._last_flush_mono = time.monotonic()
+        self._conn: sqlite3.Connection | None = None
+        self._init_db()
+        atexit.register(self.close)
+
+    def _init_db(self) -> None:
+        try:
+            if str(self._db_path) != ":memory:":
+                self._db_path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(self._db_path.parent, 0o700)
+                except OSError:
+                    pass
+            conn = sqlite3.connect(str(self._db_path), check_same_thread=False, timeout=5.0)
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS hourly_usage (
+                    day TEXT NOT NULL,
+                    hour INTEGER NOT NULL,
+                    model TEXT NOT NULL,
+                    backend TEXT NOT NULL,
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    compute_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (day, hour, model, backend)
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_hourly_usage_day ON hourly_usage(day)")
+            conn.commit()
+            self._conn = conn
+        except Exception as exc:
+            print(f"[llm-pulse] usage db fallback to memory: {exc}", file=sys.stderr, flush=True)
+            conn = sqlite3.connect(":memory:", check_same_thread=False)
+            conn.execute(
+                """
+                CREATE TABLE hourly_usage (
+                    day TEXT NOT NULL,
+                    hour INTEGER NOT NULL,
+                    model TEXT NOT NULL,
+                    backend TEXT NOT NULL,
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    compute_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (day, hour, model, backend)
+                )
+                """
+            )
+            self._conn = conn
+
+    def record(
+        self,
+        *,
+        wall_ts: float,
+        model: str,
+        backend: str,
+        prompt: float,
+        compute_prompt: float,
+        cached: float,
+        output: float,
+    ) -> None:
+        p = max(0, int(round(prompt)))
+        cp = max(0, int(round(compute_prompt)))
+        ch = max(0, int(round(min(cached, prompt))))
+        out = max(0, int(round(output)))
+        if p == 0 and out == 0:
+            return
+        dt = datetime.fromtimestamp(wall_ts)
+        key = (dt.strftime("%Y-%m-%d"), dt.hour, _clean_label(model, 80) or "unknown", _clean_label(backend, 24) or "llm")
+        with self._lock:
+            acc = self._pending.get(key)
+            if acc is None:
+                self._pending[key] = [p, cp, ch, out]
+            else:
+                acc[0] += p
+                acc[1] += cp
+                acc[2] += ch
+                acc[3] += out
+
+    def flush(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if not self._pending:
+                return
+            if not force and (now - self._last_flush_mono) < USAGE_FLUSH_INTERVAL_S:
+                return
+            if self._conn is None:
+                return
+            batch = [(k[0], k[1], k[2], k[3], v[0], v[1], v[2], v[3]) for k, v in self._pending.items()]
+            try:
+                self._conn.executemany(
+                    """
+                    INSERT INTO hourly_usage
+                        (day, hour, model, backend, prompt_tokens, compute_prompt_tokens, cached_tokens, output_tokens)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(day, hour, model, backend) DO UPDATE SET
+                        prompt_tokens = prompt_tokens + excluded.prompt_tokens,
+                        compute_prompt_tokens = compute_prompt_tokens + excluded.compute_prompt_tokens,
+                        cached_tokens = cached_tokens + excluded.cached_tokens,
+                        output_tokens = output_tokens + excluded.output_tokens
+                    """,
+                    batch,
+                )
+                self._conn.commit()
+                self._pending.clear()
+                self._last_flush_mono = now
+            except Exception as exc:
+                print(f"[llm-pulse] usage db flush error: {exc}", file=sys.stderr, flush=True)
+
+    def close(self) -> None:
+        self.flush(force=True)
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+
+    def query_range(self, start_day: str | None, end_day: str | None) -> dict[str, Any]:
+        """Return totals, per-model breakdown, and daily series for [start_day, end_day] inclusive."""
+        by_model: dict[str, list[int]] = {}
+        by_day: dict[str, list[int]] = {}
+
+        with self._lock:
+            if self._conn is not None:
+                where: list[str] = []
+                params: list[Any] = []
+                if start_day is not None:
+                    where.append("day >= ?")
+                    params.append(start_day)
+                if end_day is not None:
+                    where.append("day <= ?")
+                    params.append(end_day)
+                clause = (" WHERE " + " AND ".join(where)) if where else ""
+                cur = self._conn.execute(
+                    f"""
+                    SELECT day, model,
+                           SUM(prompt_tokens), SUM(compute_prompt_tokens),
+                           SUM(cached_tokens), SUM(output_tokens)
+                    FROM hourly_usage{clause}
+                    GROUP BY day, model
+                    """,
+                    params,
+                )
+                for day_s, model_s, p, cp, ch, out in cur.fetchall():
+                    m_acc = by_model.setdefault(model_s, [0, 0, 0, 0])
+                    m_acc[0] += int(p or 0)
+                    m_acc[1] += int(cp or 0)
+                    m_acc[2] += int(ch or 0)
+                    m_acc[3] += int(out or 0)
+                    d_acc = by_day.setdefault(day_s, [0, 0, 0, 0])
+                    d_acc[0] += int(p or 0)
+                    d_acc[1] += int(cp or 0)
+                    d_acc[2] += int(ch or 0)
+                    d_acc[3] += int(out or 0)
+
+            # Merge unflushed live deltas
+            for (day_s, _hr, model_s, _bk), vals in self._pending.items():
+                if start_day is not None and day_s < start_day:
+                    continue
+                if end_day is not None and day_s > end_day:
+                    continue
+                m_acc = by_model.setdefault(model_s, [0, 0, 0, 0])
+                d_acc = by_day.setdefault(day_s, [0, 0, 0, 0])
+                for i in range(4):
+                    m_acc[i] += vals[i]
+                    d_acc[i] += vals[i]
+
+        tot_p = sum(v[0] for v in by_model.values())
+        tot_cp = sum(v[1] for v in by_model.values())
+        tot_ch = sum(v[2] for v in by_model.values())
+        tot_out = sum(v[3] for v in by_model.values())
+
+        models_list = [
+            {
+                "model": m,
+                "prompt": v[0],
+                "compute": v[1],
+                "cached": v[2],
+                "output": v[3],
+                "total": v[0] + v[3],
+            }
+            for m, v in sorted(by_model.items(), key=lambda kv: (kv[1][0] + kv[1][3]), reverse=True)
+        ]
+        daily_list = [
+            {
+                "day": d,
+                "prompt": v[0],
+                "compute": v[1],
+                "cached": v[2],
+                "output": v[3],
+                "total": v[0] + v[3],
+            }
+            for d, v in sorted(by_day.items())
+        ]
+
+        return {
+            "start_day": start_day,
+            "end_day": end_day,
+            "totals": {
+                "prompt": tot_p,
+                "compute": tot_cp,
+                "cached": tot_ch,
+                "output": tot_out,
+                "total": tot_p + tot_out,
+            },
+            "by_model": models_list,
+            "daily": daily_list,
+        }
+
+    def resolve_period(self, period: str, today: date | None = None) -> tuple[str | None, str | None]:
+        ref = today or date.today()
+        if period == "today":
+            s = ref.isoformat()
+            return s, s
+        if period == "yesterday":
+            y = (ref - timedelta(days=1)).isoformat()
+            return y, y
+        if period == "7d":
+            return (ref - timedelta(days=6)).isoformat(), ref.isoformat()
+        if period == "30d":
+            return (ref - timedelta(days=29)).isoformat(), ref.isoformat()
+        return None, None
+
+    def summary(self) -> dict[str, Any]:
+        today = date.today()
+        out_periods: dict[str, Any] = {}
+        by_model: dict[str, list[dict[str, Any]]] = {}
+        for key in ("today", "yesterday", "7d", "30d", "all"):
+            s, e = self.resolve_period(key, today)
+            res = self.query_range(s, e)
+            out_periods[key] = {
+                **res["totals"],
+                "start_day": s,
+                "end_day": e,
+            }
+            by_model[key] = res["by_model"]
+        return {
+            "today_day": today.isoformat(),
+            "periods": out_periods,
+            "by_model": by_model,
+        }
+
+
 class TelemetryCollector:
-    def __init__(self) -> None:
+    def __init__(self, usage_db_path: Path | None = None) -> None:
         self._lock = threading.Lock()
         self._nvml = NvmlReader()
+        self._usage = UsageStore(usage_db_path)
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self._cpu_cores = os.cpu_count() or 1
         self._prev_cpu = read_cpu_ticks()
@@ -831,7 +1106,16 @@ class TelemetryCollector:
         self._last_error_log_mono: float = 0.0
 
     def close(self) -> None:
+        self._usage.close()
         self._nvml.close()
+
+    def query_usage(self, *, period: str | None = None, start_day: str | None = None, end_day: str | None = None) -> dict[str, Any]:
+        if start_day is not None or end_day is not None:
+            return self._usage.query_range(start_day, end_day)
+        s, e = self._usage.resolve_period(period or "today")
+        res = self._usage.query_range(s, e)
+        res["period"] = period or "today"
+        return res
 
     def _discover_if_due(self, now_mono: float) -> dict[str, dict[str, Any]]:
         """Discover newly opened local listening LLM endpoints + configured extras."""
@@ -1056,6 +1340,16 @@ class TelemetryCollector:
                     d_compute_prompt = max(0.0, compute_prompt_tot - prev["compute_prompt"])
                 else:
                     d_compute_prompt = max(0.0, d_prompt - d_pfx_h)
+                if supports_tps and (d_prompt > 0.0 or d_gen > 0.0):
+                    self._usage.record(
+                        wall_ts=scrape_wall,
+                        model=model_name,
+                        backend=backend,
+                        prompt=d_prompt,
+                        compute_prompt=d_compute_prompt,
+                        cached=d_pfx_h,
+                        output=d_gen,
+                    )
 
             self._prev_engine[eid] = {
                 "mono": scrape_mono,
@@ -1176,6 +1470,9 @@ class TelemetryCollector:
             )
         recent = (live_rows + list(self._recent_bursts))[:8]
 
+        self._usage.flush()
+        usage_summary = self._usage.summary()
+
         snap = {
             "ts": round(now_wall, 3),
             "host": _clean_label(os.uname().nodename, 64),
@@ -1205,6 +1502,7 @@ class TelemetryCollector:
                 "prefill_tps": round(total_prefill_tps, 1),
                 "engines_online": len(engines),
             },
+            "usage": usage_summary,
             "engines": engines,
             "recent_bursts": recent,
             "history": {k: list(v) for k, v in self._hist.items()},
@@ -1336,6 +1634,28 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/metrics":
                 snap, _, _ = server.collector.get_snapshot_with_freshness()
                 body = json.dumps(snap, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                self._send(HTTPStatus.OK, "application/json; charset=utf-8", body, head_only=head_only)
+                return
+
+            if path == "/api/usage":
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                start_d = (qs.get("from") or [None])[0]
+                end_d = (qs.get("to") or [None])[0]
+                period = (qs.get("period") or ["today"])[0]
+                if start_d is not None or end_d is not None:
+                    if (start_d and not DATE_RE.match(start_d)) or (end_d and not DATE_RE.match(end_d)):
+                        self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", b'{"error":"invalid date format, use YYYY-MM-DD"}', head_only=head_only)
+                        return
+                    if start_d and end_d and start_d > end_d:
+                        self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", b'{"error":"from must be <= to"}', head_only=head_only)
+                        return
+                    res = server.collector.query_usage(start_day=start_d, end_day=end_d)
+                else:
+                    if period not in ("today", "yesterday", "7d", "30d", "all"):
+                        self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", b'{"error":"invalid period"}', head_only=head_only)
+                        return
+                    res = server.collector.query_usage(period=period)
+                body = json.dumps(res, ensure_ascii=False, allow_nan=False).encode("utf-8")
                 self._send(HTTPStatus.OK, "application/json; charset=utf-8", body, head_only=head_only)
                 return
 

@@ -20,6 +20,7 @@
 - **多推理后端统一支持**：自动识别 **vLLM**、**SGLang**、**llama.cpp（`llama-server`）**、**Strata** 与 **Ollama**，实时展示生成/预填充 `tok/s`、KV 缓存、前缀缓存命中率、投机解码倍率及最近推理批次。
 - **极简单屏暗黑风格**：无需部署 Prometheus / Grafana，告别杂乱图表与多级菜单，网页与终端 TUI 一屏直看所有核心指标。
 - **内置中英文一键切换**：网页右上角点 `中 / EN`、按 `L` 或访问 `?lang=en` / `?lang=zh` 即刻切换；终端 TUI 同样按 `L` 实时切换。
+- **持久化 Token 累计账本（SQLite）**：按小时自动落盘记录输入、缓存复用与输出 Token，重启服务或切换模型不丢失；支持 **今日 / 昨日 / 7天 / 30天 / 全部 / 自定义日期区间** 统计及按模型明细（同时暴露 `/api/usage` 接口）。
 - **极致轻量与安全**：后台常驻仅 ~30 MiB 内存；内置离线自托管 `JetBrains Mono` 字体；默认仅监听 `127.0.0.1`，支持按内网网段白名单放行。
 
 ## 支持的硬件与推理引擎
@@ -92,12 +93,15 @@ docker run -d --name llm-pulse \
 | `LLM_PULSE_PORT` | `3001` | 监听端口 |
 | `LLM_PULSE_ALLOWED_CIDRS` | `127.0.0.0/8,::1/128` | 允许访问的来源网段（例如追加 `192.168.1.0/24`） |
 | `LLM_PULSE_EXTRA_URLS` | *(空)* | 额外监控远端或高位端口实例（逗号分隔） |
+| `LLM_PULSE_DATA_DIR` | `~/.local/share/llm-pulse` | 持久化 Token SQLite 账本目录（`usage.db`） |
 | `LLM_PULSE_POLL_INTERVAL` | `1.0` | 指标采集间隔（秒） |
 | `LLM_PULSE_DISCOVERY_INTERVAL` | `5.0` | 本机端口自动发现间隔（秒） |
 
 ## 快捷键（网页 & 终端通用）
 
 - `1–9`：切换监控模型
+- `T`：切换 Token 统计周期（`今日 / 昨日 / 7天 / 30天 / 全部`）
+- `M`：切换右下表格（实时推理 / 按模型统计）
 - `Space`：暂停 / 继续刷新
 - `r`：立即刷新
 - `L`：切换中 / 英文

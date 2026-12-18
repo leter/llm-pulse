@@ -114,9 +114,15 @@ COPY = {
         "bar_ram": "系统统一内存",
         "tbl_bursts": "最近推理记录（估算）",
         "tbl_engines": "在线引擎",
+        "tbl_usage": "周期 Token 明细",
+        "tbl_usage_empty": "该周期暂无记录（新推理将自动落盘累计）",
         "cols_bursts": ("时间", "模型", "状态", "输入", "输出", "速度", "耗时"),
         "cols_engines": ("模型", "状态", "速度", "输入", "输出", "KV"),
-        "footer_keys": "1-3 切模型   Space 暂停   r 刷新   L 切语言   q 退出",
+        "cols_usage": ("模型", "输入", "缓存", "输出", "总计"),
+        "usage_title": "Token 累计  ",
+        "periods": {"today": "今日", "yesterday": "昨日", "7d": "7天", "30d": "30天", "all": "全部"},
+        "usage_stats": "总计 {tot} · 输出 {out} · 输入 {inp} · 缓存 {ch}",
+        "footer_keys": "1-3 切模型   T 切周期   M 切明细   Space 暂停   L 切语言   q 退出",
         "footer_src": "数据源: {src} · {url}",
         "na": "不可用",
         "retry_hint": "r 重试   q 退出",
@@ -167,9 +173,15 @@ COPY = {
         "bar_ram": "Unified RAM",
         "tbl_bursts": "Recent bursts (est.)",
         "tbl_engines": "Active engines",
+        "tbl_usage": "Usage by model",
+        "tbl_usage_empty": "No recorded tokens in this period yet",
         "cols_bursts": ("TIME", "MODEL", "ST", "IN", "OUT", "TOK/S", "DUR"),
         "cols_engines": ("MODEL", "STATE", "TOK/S", "IN", "OUT", "KV"),
-        "footer_keys": "1-3 model   Space pause   r refresh   L lang   q quit",
+        "cols_usage": ("MODEL", "PROMPT", "CACHED", "OUTPUT", "TOTAL"),
+        "usage_title": "Token usage  ",
+        "periods": {"today": "Today", "yesterday": "Yest", "7d": "7D", "30d": "30D", "all": "All"},
+        "usage_stats": "Total {tot} · Out {out} · In {inp} · Cache {ch}",
+        "footer_keys": "1-3 model   T period   M breakdown   Space pause   L lang   q quit",
         "footer_src": "src: {src} · {url}",
         "na": "N/A",
         "retry_hint": "r retry   q quit",
@@ -348,6 +360,9 @@ def derive_web_root(api_url: str) -> str:
     return api_url
 
 
+PERIOD_ORDER = ("today", "yesterday", "7d", "30d", "all")
+
+
 def build_view(
     data: dict[str, Any] | None,
     selected_id: str | None,
@@ -359,6 +374,8 @@ def build_view(
     term_h: int,
     phase: int,
     lang: str = "zh",
+    period: str = "today",
+    table_mode: str = "live",
 ) -> Group:
     c = COPY.get(lang, COPY["zh"])
     use_big = term_w >= 96 and term_h >= 27
@@ -681,9 +698,63 @@ def build_view(
     ])
     left_bars = Group(*bar_items)
 
+    # Token usage 1-line ledger strip
+    usage = data.get("usage") or {}
+    u_periods = usage.get("periods") or {}
+    u_models = (usage.get("by_model") or {}).get(period) or []
+    u_cur = u_periods.get(period) or {}
+
+    usage_row = Table.grid(expand=True)
+    usage_row.add_column(justify="left", ratio=1, no_wrap=True, overflow="ellipsis")
+    usage_row.add_column(justify="right", no_wrap=True)
+
+    u_left = Text()
+    u_left.append(c["usage_title"], style=f"bold {GREEN}")
+    for pkey in PERIOD_ORDER:
+        plbl = c["periods"][pkey]
+        if pkey == period:
+            u_left.append(f"[{plbl}] ", style=f"bold {GREEN}")
+        else:
+            u_left.append(f"{plbl} ", style=DIM)
+
+    u_right = Text()
+    u_right.append(
+        c["usage_stats"].format(
+            tot=fmt_num(u_cur.get("total", 0)),
+            out=fmt_num(u_cur.get("output", 0)),
+            inp=fmt_num(u_cur.get("prompt", 0)),
+            ch=fmt_num(u_cur.get("cached", 0)),
+        ),
+        style=f"bold {TEXT}",
+    )
+    usage_row.add_row(u_left, u_right)
+
     recent = data.get("recent_bursts") or []
     max_rows = 6 if spacious else 4
-    if recent:
+    if table_mode == "models":
+        utbl = Table(box=None, padding=(0, 1), expand=True, show_edge=False)
+        justs = ("left", "right", "right", "right", "right")
+        for col, just in zip(c["cols_usage"], justs):
+            utbl.add_column(col, justify=just, style=TEXT, header_style=DIM, no_wrap=True)
+        if u_models:
+            for m in u_models[:max_rows]:
+                utbl.add_row(
+                    Text(clean(m.get("model"), 18), style=TEXT),
+                    Text(fmt_num(m.get("prompt")), style=TEXT),
+                    Text(fmt_num(m.get("cached")), style=MUTED),
+                    Text(fmt_num(m.get("output")), style=GREEN),
+                    Text(fmt_num(m.get("total")), style=f"bold {TEXT}"),
+                )
+            right_panel = Group(
+                Text(f"{c['tbl_usage']} ({c['periods'].get(period, period)})", style=f"bold {GREEN}"),
+                utbl,
+            )
+        else:
+            right_panel = Group(
+                Text(f"{c['tbl_usage']} ({c['periods'].get(period, period)})", style=f"bold {GREEN}"),
+                Text(c["tbl_usage_empty"], style=MUTED),
+            )
+    elif recent:
         rtbl = Table(box=None, padding=(0, 1), expand=True, show_edge=False)
         justs = ("left", "left", "left", "right", "right", "right", "right")
         for col, just in zip(c["cols_bursts"], justs):
@@ -735,7 +806,7 @@ def build_view(
     parts: list[Any] = [hdr, tabs, Rule(style=BORDER)]
     if spacious:
         parts.append(Text(""))
-    parts.extend([st_row, state_bar, Text(""), hero_grid, sub_grid])
+    parts.extend([st_row, state_bar, Text(""), hero_grid, sub_grid, usage_row])
     if spacious:
         parts.append(Text(""))
     parts.extend([bottom, Rule(style=BORDER), footer])
@@ -842,6 +913,8 @@ def run_tui(*, api: str | None = None, lang: str = "zh", once: bool = False) -> 
     worker.start()
 
     selected_id: str | None = None
+    period = "today"
+    table_mode = "live"
     last_seq = shared["seq"]
     last_size = (console.width, console.height)
     phase = 0
@@ -865,6 +938,8 @@ def run_tui(*, api: str | None = None, lang: str = "zh", once: bool = False) -> 
                 console.height,
                 phase,
                 lang,
+                period,
+                table_mode,
             ),
             console=console,
             screen=True,
@@ -891,6 +966,12 @@ def run_tui(*, api: str | None = None, lang: str = "zh", once: bool = False) -> 
                     elif ch in ("l", "L"):
                         lang = "en" if lang == "zh" else "zh"
                         dirty = True
+                    elif ch in ("t", "T"):
+                        period = PERIOD_ORDER[(PERIOD_ORDER.index(period) + 1) % len(PERIOD_ORDER)]
+                        dirty = True
+                    elif ch in ("m", "M"):
+                        table_mode = "models" if table_mode == "live" else "live"
+                        dirty = True
                     elif ch.isdigit() and ch != "0":
                         idx = int(ch) - 1
                         with state_lock:
@@ -915,7 +996,20 @@ def run_tui(*, api: str | None = None, lang: str = "zh", once: bool = False) -> 
                         last_seq = cur_seq
                     last_size = cur_size
                     live.update(
-                        build_view(snap, selected_id, paused, src, api_url, err, cur_size[0], cur_size[1], phase, lang),
+                        build_view(
+                            snap,
+                            selected_id,
+                            paused,
+                            src,
+                            api_url,
+                            err,
+                            cur_size[0],
+                            cur_size[1],
+                            phase,
+                            lang,
+                            period,
+                            table_mode,
+                        ),
                         refresh=True,
                     )
     except KeyboardInterrupt:

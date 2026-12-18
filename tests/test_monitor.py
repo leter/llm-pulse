@@ -126,3 +126,37 @@ def test_burst_rate_consistency_and_tui_markup_safety(monkeypatch) -> None:
     console.print(tui.build_view(snap, None, False, "API", tui.DEFAULT_API, None, 100, 26, 0, "zh"))
     assert "test[/]" in console.export_text()
     col.close()
+
+
+def test_usage_store_persistence_and_periods(tmp_path) -> None:
+    from datetime import datetime, timedelta
+
+    db = tmp_path / "usage.db"
+    store = server.UsageStore(db)
+    now = datetime.now().replace(minute=0, second=0, microsecond=0)
+    yest = now - timedelta(days=1)
+    old = now - timedelta(days=10)
+
+    store.record(wall_ts=now.timestamp(), model="qwen4", backend="vllm", prompt=1000, compute_prompt=200, cached=800, output=300)
+    store.record(wall_ts=yest.timestamp(), model="qwen4", backend="vllm", prompt=2000, compute_prompt=500, cached=1500, output=400)
+    store.record(wall_ts=old.timestamp(), model="ocr", backend="vllm", prompt=500, compute_prompt=500, cached=0, output=100)
+
+    # Live in-memory overlay works before flush
+    s0 = store.summary()
+    assert s0["periods"]["today"]["output"] == 300
+    assert s0["periods"]["today"]["total"] == 1300
+    assert s0["periods"]["yesterday"]["output"] == 400
+    assert s0["periods"]["7d"]["total"] == 3700
+    assert s0["periods"]["30d"]["total"] == 4300
+    store.close()
+
+    # Reopen from SQLite and verify persistence + custom date range
+    store2 = server.UsageStore(db)
+    s1 = store2.summary()
+    assert s1["periods"]["today"]["total"] == 1300
+    assert s1["periods"]["yesterday"]["total"] == 2400
+    assert s1["periods"]["all"]["total"] == 4300
+    custom = store2.query_range(yest.strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d"))
+    assert custom["totals"]["total"] == 3700
+    assert len(custom["by_model"]) == 1 and custom["by_model"][0]["model"] == "qwen4"
+    store2.close()

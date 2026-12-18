@@ -20,6 +20,7 @@ English · [简体中文](README.zh-CN.md)
 - **Multi-backend LLM telemetry** — live token throughput (`tok/s`), computed prefill speed, KV cache usage, prefix cache hit rate, speculative decoding acceptance, and recent request bursts across **vLLM**, **SGLang**, **llama.cpp (`llama-server`)**, **Strata**, and **Ollama**.
 - **Strata-inspired single-screen minimalism** — no Prometheus, no Grafana, no cluttered multi-tab noise. Everything fits cleanly on one screen in both the browser and terminal TUI.
 - **Instant EN / ZH bilingual toggle** — click `EN / 中`, press `L`, or append `?lang=en` / `?lang=zh` to the URL.
+- **Persistent token usage ledger (SQLite)** — tracks hourly prompt, cached, and output tokens across restarts; switch between **Today / Yesterday / 7D / 30D / All / Custom date range** and inspect per-model breakdowns (`GET /api/usage`).
 - **Tiny & secure** — ~30 MiB RAM footprint, self-hosted `JetBrains Mono` variable fonts (works 100% offline in LAN), strict CSP, loopback-only by default with CIDR allowlist support.
 
 ## Supported Hardware & Engines
@@ -94,12 +95,15 @@ All settings can be passed via CLI flags (`llm-pulse serve --help`) or environme
 | `LLM_PULSE_PORT` | `3001` | HTTP port |
 | `LLM_PULSE_ALLOWED_CIDRS` | `127.0.0.0/8,::1/128` | Comma-separated client IP allowlist (e.g. add `192.168.1.0/24` for trusted LAN) |
 | `LLM_PULSE_EXTRA_URLS` | *(empty)* | Extra remote or custom-port endpoints (e.g. `http://10.0.0.5:8000`) |
+| `LLM_PULSE_DATA_DIR` | `~/.local/share/llm-pulse` | Directory storing persistent SQLite token ledger (`usage.db`) |
 | `LLM_PULSE_POLL_INTERVAL` | `1.0` | Telemetry poll interval in seconds |
 | `LLM_PULSE_DISCOVERY_INTERVAL` | `5.0` | Local port discovery interval in seconds |
 
 ## Keyboard Shortcuts (Web & TUI)
 
 - `1–9` — Switch focused model / engine
+- `T` — Cycle token usage period (`Today / Yesterday / 7D / 30D / All`)
+- `M` — Toggle bottom-right table between live bursts and per-model token usage
 - `Space` — Pause / resume polling
 - `r` — Refresh immediately
 - `L` — Toggle English / Chinese
