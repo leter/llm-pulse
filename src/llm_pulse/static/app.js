@@ -79,7 +79,7 @@
       barVramMeta: (used, total) => `${used} / ${total} GiB`,
       barRamMeta: (used, total) => `${used} / ${total} GiB`,
       speedMeta: (peak, span) => (peak > 0 ? `峰值 ${peak} · 近 ${span}s` : `近 ${span}s`),
-      pctMeta: (span) => `0–100% · ${span}s`,
+      pctMeta: '0–100%',
       tipAgo: (s, val, unit) => (s === 0 ? `此刻 · ${val}${unit}` : `${s}秒前 · ${val}${unit}`),
       customInvalid: '开始日期不能晚于结束日期',
       customError: '查询失败，请稍后重试',
@@ -187,7 +187,7 @@
       barVramMeta: (used, total) => `${used} / ${total} GiB`,
       barRamMeta: (used, total) => `${used} / ${total} GiB`,
       speedMeta: (peak, span) => (peak > 0 ? `peak ${peak} · ${span}s` : `last ${span}s`),
-      pctMeta: (span) => `0–100% · ${span}s`,
+      pctMeta: '0–100%',
       tipAgo: (s, val, unit) => (s === 0 ? `now · ${val}${unit}` : `${s}s ago · ${val}${unit}`),
       customInvalid: 'Start date must be on or before end date',
       customError: 'Failed to load custom range',
@@ -412,7 +412,6 @@
     const raw = Array.isArray(values) && values.length ? values : Array(limit).fill(0);
     const arr = raw.length > limit ? raw.slice(-limit) : raw;
     const maxVal = fixedMax || Math.max(1, ...arr);
-    const isBounded = el.classList.contains('bounded');
     if (el.childElementCount !== arr.length) {
       const frag = document.createDocumentFragment();
       for (let i = 0; i < arr.length; i++) {
@@ -435,20 +434,43 @@
       const ago = Number.isInteger(rawAgo) ? rawAgo : Number(rawAgo.toFixed(1));
       const disp = unit === '%' || unit === ' °C' ? Math.round(v) : v.toFixed(1);
       slot.title = d.tipAgo(ago, disp, unit);
-      // Subtle left-to-right recency fade (older slightly dimmer, latest full brightness)
       const alpha = (0.45 + (0.55 * (i + 1)) / n).toFixed(2);
       if (v <= 0) {
         fill.classList.add('zero');
-        fill.style.height = isBounded ? '0%' : '2px';
+        fill.style.height = '2px';
         fill.style.opacity = '1';
       } else {
         fill.classList.remove('zero');
-        const pct = isBounded
-          ? Math.max(4, Math.min(100, (v / maxVal) * 100))
-          : Math.max(10, Math.min(100, (v / maxVal) * 100));
+        const pct = Math.max(10, Math.min(100, (v / maxVal) * 100));
         fill.style.height = pct.toFixed(0) + '%';
         fill.style.opacity = alpha;
       }
+    }
+  }
+
+  function renderGauge(el, pct, tone = 'green', tipText = '') {
+    if (!el) return;
+    const slots = Number(el.dataset.segments) || 20;
+    const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+    let filled = 0;
+    if (clamped >= 99.5) filled = slots;
+    else if (clamped > 0) filled = Math.min(slots - 1, Math.max(1, Math.round((clamped / 100) * slots)));
+
+    el.className = 'gauge' + (tone && tone !== 'green' ? ' ' + tone : '');
+    if (tipText) el.title = tipText;
+
+    if (el.childElementCount !== slots) {
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < slots; i++) {
+        const seg = document.createElement('span');
+        seg.className = 'gauge-seg';
+        frag.appendChild(seg);
+      }
+      el.replaceChildren(frag);
+    }
+    const segs = el.children;
+    for (let i = 0; i < slots; i++) {
+      segs[i].classList.toggle('on', i < filled);
     }
   }
 
@@ -752,8 +774,8 @@
     const speedPeak = eh.gen_tps && eh.gen_tps.length ? Math.max(0, ...eh.gen_tps.map(Number)) : 0;
     const spanS = Math.max(1, Math.round(28 * lastPollIntervalS));
     setText('m-speed', d.speedMeta(speedPeak > 0 ? speedPeak.toFixed(1) : 0, spanS));
-    setText('m-gpu', d.pctMeta(spanS));
-    setText('m-mem', d.pctMeta(spanS));
+    setText('m-gpu', d.pctMeta);
+    setText('m-mem', d.pctMeta);
     renderSpark(document.getElementById('sp-speed'), eh.gen_tps, 0, ' tok/s');
 
     const gpuUtil = Math.round(gpu.util_pct || 0);
@@ -768,20 +790,23 @@
       if (gpuEl) gpuEl.className = 'hero-val';
     }
     setText('s-gpu', gpu.name || d.na);
-    renderSpark(document.getElementById('sp-gpu'), h.gpu_util, 100, '%');
+    renderGauge(document.getElementById('sp-gpu'), gpu.available ? (gpu.util_pct || 0) : 0, 'green', `${gpuUtil}%`);
 
     const mem = data.memory || {};
     const isUnified = mem.is_unified !== false;
     setText('t-mem', isUnified ? d.cards.mem : d.vramTitle);
     const memPctEl = document.getElementById('v-mem-pct');
+    let activeMemPct = 0;
     if (!isUnified && mem.compute_gib != null && mem.compute_total_gib) {
-      const vpct = Math.round(mem.compute_pct || 0);
+      activeMemPct = Number(mem.compute_pct || 0);
+      const vpct = Math.round(activeMemPct);
       setText('v-mem-pct', String(vpct));
       if (memPctEl) memPctEl.className = vpct >= 90 ? 'hero-val amber' : 'hero-val';
       setText('v-mem', `${Number(mem.compute_gib).toFixed(1)} / ${Number(mem.compute_total_gib).toFixed(0)} GiB`);
       setText('s-mem', `${gpu.compute_procs || 0} CUDA procs`);
     } else {
-      const rpct = Math.round(mem.pct || 0);
+      activeMemPct = Number(mem.pct || 0);
+      const rpct = Math.round(activeMemPct);
       setText('v-mem-pct', String(rpct));
       if (memPctEl) memPctEl.className = rpct >= 90 ? 'hero-val amber' : 'hero-val';
       setText('v-mem', `${Number(mem.used_gib || 0).toFixed(1)} / ${Number(mem.total_gib || 0).toFixed(0)} GiB`);
@@ -792,20 +817,26 @@
           : d.memSubAvail(Number(mem.avail_gib || 0).toFixed(1))
       );
     }
-    renderSpark(document.getElementById('sp-mem'), h.mem_pct, 100, '%');
+    renderGauge(
+      document.getElementById('sp-mem'),
+      activeMemPct,
+      activeMemPct >= 90 ? 'amber' : 'green',
+      `${Math.round(activeMemPct)}%`
+    );
 
     // Tier 2: Secondary Metrics
     const temp = gpu.temp_c;
     const spTemp = document.getElementById('sp-temp');
     const vTempEl = document.getElementById('v-temp');
-    if (spTemp) spTemp.className = 'spark bounded ' + (temp != null && temp >= 80 ? 'red' : 'amber');
+    const tempTone = temp != null && temp >= 80 ? 'red' : 'amber';
     if (vTempEl) {
       vTempEl.className = 'card-val' + (temp != null && temp >= 80 ? ' red' : (temp != null && temp >= 75 ? ' amber' : ''));
     }
     setText('v-temp', temp != null ? `${Math.round(temp)} °C` : d.na);
     setText('s-temp', gpu.clock_sm_mhz ? d.tempSub(gpu.clock_sm_mhz) : (gpu.name || d.na));
-    renderSpark(spTemp, h.gpu_temp, 95, ' °C');
+    renderGauge(spTemp, temp != null ? (Number(temp) / 95) * 100 : 0, tempTone, temp != null ? `${Math.round(temp)} / 95 °C` : d.na);
 
+    const pwrLimit = Number(gpu.power_limit_w || 140);
     setText('v-power', gpu.power_w != null ? `${Number(gpu.power_w).toFixed(1)} W` : d.na);
     setText(
       's-power',
@@ -813,12 +844,22 @@
         ? d.powerSubLimit(Math.round(gpu.power_limit_w))
         : (isUnified ? d.powerSubUnified : d.powerSubDefault)
     );
-    renderSpark(document.getElementById('sp-power'), h.gpu_power, gpu.power_limit_w || 140, ' W');
+    renderGauge(
+      document.getElementById('sp-power'),
+      gpu.power_w != null ? (Number(gpu.power_w) / pwrLimit) * 100 : 0,
+      'green',
+      gpu.power_w != null ? `${Number(gpu.power_w).toFixed(1)} / ${Math.round(pwrLimit)} W` : d.na
+    );
 
+    let cacheGaugePct = 0;
+    let cacheGaugeTone = 'green';
     if (eng) {
-      const hitText = eng.prefix_queries > 0
+      const hasPrefix = eng.prefix_queries > 0;
+      const hitText = hasPrefix
         ? d.cacheHitVal(Number(eng.prefix_hit_pct).toFixed(1))
         : d.cacheKvVal(Number(eng.kv_pct).toFixed(1));
+      cacheGaugePct = hasPrefix ? Number(eng.prefix_hit_pct || 0) : Number(eng.kv_pct || 0);
+      cacheGaugeTone = !hasPrefix && cacheGaugePct >= 85 ? 'amber' : 'green';
       setText('v-cache', hitText);
       setText('m-cache', `KV ${Number(eng.kv_pct || 0).toFixed(0)}%`);
       setText(
@@ -832,12 +873,13 @@
       setText('m-cache', 'KV --');
       setText('s-cache', d.cacheNone);
     }
-    renderSpark(document.getElementById('sp-kv'), eh.kv_pct, 100, '%');
+    renderGauge(document.getElementById('sp-kv'), cacheGaugePct, cacheGaugeTone, `${cacheGaugePct.toFixed(1)}%`);
 
     const cpu = data.cpu || {};
-    setText('v-cpu', `${Math.round(cpu.pct || 0)}%`);
+    const cpuPct = Number(cpu.pct || 0);
+    setText('v-cpu', `${Math.round(cpuPct)}%`);
     setText('s-cpu', d.cpuSub(cpu.cores || 20, data.host || 'linux'));
-    renderSpark(document.getElementById('sp-cpu'), h.cpu_pct, 100, '%');
+    renderGauge(document.getElementById('sp-cpu'), cpuPct, cpuPct >= 90 ? 'amber' : 'green', `${Math.round(cpuPct)}%`);
 
     const disk = data.disk || {};
     setText('v-disk', `${Number(disk.read_mibs || 0).toFixed(1)} MiB/s`);

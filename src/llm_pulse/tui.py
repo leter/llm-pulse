@@ -283,6 +283,25 @@ def sparkline(values: list[float], width: int, fixed_max: float = 0.0, color: st
     return t
 
 
+def segment_gauge(pct: float, width: int, color: str = GREEN) -> Text:
+    """Horizontal 0-100% segmented capacity meter: solid filled blocks + hollow empty blocks."""
+    slots = max(8, width)
+    clamped = max(0.0, min(100.0, pct))
+    if clamped >= 99.5:
+        filled = slots
+    elif clamped > 0.0:
+        filled = min(slots - 1, max(1, int(round(clamped / 100.0 * slots))))
+    else:
+        filled = 0
+    t = Text(no_wrap=True)
+    if filled > 0:
+        t.append("▮" * filled, style=color)
+    rem = slots - filled
+    if rem > 0:
+        t.append("▯" * rem, style=TRACK)
+    return t
+
+
 def hero_card(
     title: str,
     big_num: str,
@@ -296,12 +315,18 @@ def hero_card(
     fixed_max: float = 0.0,
     spark_width: int = 28,
     use_big: bool = True,
+    gauge_pct: float | None = None,
 ) -> Panel:
+    vis = (
+        segment_gauge(gauge_pct, width=spark_width, color=bar_color)
+        if gauge_pct is not None
+        else sparkline(series, width=spark_width, fixed_max=fixed_max, color=bar_color)
+    )
     if use_big:
         body = Group(
             render_big_number(big_num, unit=unit, aux=aux, color=num_color),
             Text(subtitle, style=MUTED, no_wrap=True, overflow="ellipsis"),
-            sparkline(series, width=spark_width, fixed_max=fixed_max, color=bar_color),
+            vis,
         )
         height = 7
     else:
@@ -314,7 +339,7 @@ def hero_card(
         body = Group(
             val_line,
             Text(subtitle, style=MUTED, no_wrap=True, overflow="ellipsis"),
-            sparkline(series, width=spark_width, fixed_max=fixed_max, color=bar_color),
+            vis,
         )
         height = 5
     return Panel(
@@ -338,11 +363,17 @@ def sub_card(
     bar_color: str = GREEN,
     fixed_max: float = 0.0,
     spark_width: int = 16,
+    gauge_pct: float | None = None,
 ) -> Panel:
+    vis = (
+        segment_gauge(gauge_pct, width=spark_width, color=bar_color)
+        if gauge_pct is not None
+        else sparkline(series, width=spark_width, fixed_max=fixed_max, color=bar_color)
+    )
     body = Group(
         Text(value, style=f"bold {val_color}", no_wrap=True, overflow="ellipsis"),
         Text(subtitle, style=MUTED, no_wrap=True, overflow="ellipsis"),
-        sparkline(series, width=spark_width, fixed_max=fixed_max, color=bar_color),
+        vis,
     )
     return Panel(
         body,
@@ -559,9 +590,9 @@ def build_view(
             hist.get("gpu_util", []),
             num_color=gpu_color,
             bar_color=GREEN,
-            fixed_max=100.0,
             spark_width=w_gpu,
             use_big=use_big,
+            gauge_pct=float(gpu.get("util_pct") or 0.0) if gpu_avail else 0.0,
         ),
         hero_card(
             mem_title,
@@ -571,10 +602,10 @@ def build_view(
             mem_sub,
             hist.get("mem_pct", []),
             num_color=mem_color,
-            bar_color=AMBER if ram_pct >= 90 else GREEN,
-            fixed_max=100.0,
+            bar_color=AMBER if ((compute_pct or 0.0) if not is_unified else ram_pct) >= 90 else GREEN,
             spark_width=w_mem,
             use_big=use_big,
+            gauge_pct=float(compute_pct) if (not is_unified and compute_pct is not None) else ram_pct,
         ),
     )
 
@@ -584,20 +615,23 @@ def build_view(
     temp_color = RED if (temp is not None and temp >= 80) else AMBER
 
     if eng:
+        has_pfx = eng.get("prefix_queries", 0) > 0
         cache_val = (
             c["cache_hit"].format(pct=eng["prefix_hit_pct"])
-            if eng.get("prefix_queries", 0) > 0
+            if has_pfx
             else c["cache_kv"].format(pct=kv_pct)
         )
+        cache_gauge_pct = float(eng["prefix_hit_pct"]) if has_pfx else kv_pct
         cache_sub = (
             c["cache_spec"].format(m=eng["spec_per_draft"], p=eng["spec_accept_pct"])
             if eng.get("spec_active")
             else c["cache_pfx"].format(h=fmt_num(eng.get("prefix_hits")), q=fmt_num(eng.get("prefix_queries")))
         )
     else:
-        cache_val, cache_sub = "--", c["no_engine"]
+        cache_val, cache_sub, cache_gauge_pct = "--", c["no_engine"], 0.0
 
     power_limit = gpu.get("power_limit_w")
+    pwr_max = float(power_limit or 140.0)
     power_sub = (
         c["power_sub_limit"].format(lim=int(round(power_limit)))
         if power_limit
@@ -615,32 +649,32 @@ def build_view(
             hist.get("gpu_temp", []),
             val_color=temp_color if (temp is not None and temp >= 75) else TEXT,
             bar_color=temp_color,
-            fixed_max=95.0,
             spark_width=sub_spark_w,
+            gauge_pct=(float(temp) / 95.0 * 100.0) if temp is not None else 0.0,
         ),
         sub_card(
             cards["power"],
             f"{gpu['power_w']:.1f} W" if gpu.get("power_w") is not None else c["na"],
             power_sub,
             hist.get("gpu_power", []),
-            fixed_max=float(power_limit or 140.0),
             spark_width=sub_spark_w,
+            gauge_pct=(float(gpu["power_w"]) / pwr_max * 100.0) if gpu.get("power_w") is not None else 0.0,
         ),
         sub_card(
             cards["cache"],
             cache_val,
             cache_sub,
             eh.get("kv_pct", []),
-            fixed_max=100.0,
             spark_width=sub_spark_w,
+            gauge_pct=cache_gauge_pct,
         ),
         sub_card(
             cards["cpu"],
             f"{int(round(cpu.get('pct') or 0))} %",
             c["cpu_sub"].format(c=cpu.get("cores", 20), h=clean(data.get("host", "linux"), 14)),
             hist.get("cpu_pct", []),
-            fixed_max=100.0,
             spark_width=sub_spark_w,
+            gauge_pct=float(cpu.get("pct") or 0.0),
         ),
         sub_card(
             cards["disk"],

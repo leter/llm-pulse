@@ -424,7 +424,6 @@
       margin-top: 14px;
     }
 
-    /* Bounded 0-100% slot: crisp hollow outline showing unused capacity up to 100% */
     .spark-slot {
       flex: 1;
       height: 100%;
@@ -434,18 +433,8 @@
       overflow: hidden;
     }
 
-    .spark.bounded .spark-slot {
-      border: 1px solid #2c3b47;
-      background: transparent;
-      transition: border-color 120ms ease;
-    }
-
     .spark-slot:hover {
       cursor: crosshair;
-    }
-
-    .spark.bounded .spark-slot:hover {
-      border-color: var(--muted);
     }
 
     .spark-slot:hover .spark-fill {
@@ -460,22 +449,50 @@
       transition: height 220ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms ease;
     }
 
-    .spark.bounded .spark-fill {
-      border-radius: 0;
-    }
-
     .spark-fill.zero {
       background: var(--cell-off);
       height: 2px;
     }
 
-    .spark.bounded .spark-fill.zero {
-      background: transparent;
-      height: 0;
-    }
-
     .spark.amber .spark-fill:not(.zero) { background: var(--amber); }
     .spark.red .spark-fill:not(.zero) { background: var(--red); }
+
+    /* Segmented 0-100% capacity gauge: solid filled blocks + completely hollow empty blocks */
+    .gauge {
+      display: flex;
+      align-items: stretch;
+      gap: 3px;
+      height: 18px;
+      margin-top: 16px;
+    }
+
+    .card.hero .gauge {
+      gap: 4px;
+      height: 24px;
+      margin-top: 18px;
+    }
+
+    .gauge-seg {
+      flex: 1;
+      height: 100%;
+      border-radius: 2.5px;
+      border: 1px solid #30414f;
+      background: transparent;
+      transition: background-color 180ms ease, border-color 180ms ease;
+    }
+
+    .gauge-seg.on {
+      background: var(--green);
+      border-color: transparent;
+    }
+
+    .gauge.amber .gauge-seg.on {
+      background: var(--amber);
+    }
+
+    .gauge.red .gauge-seg.on {
+      background: var(--red);
+    }
 
     .card-meta-tag {
       position: absolute;
@@ -854,7 +871,7 @@
 
         <article class="card hero">
           <span class="card-title" id="t-gpu">GPU 负载</span>
-          <span class="card-meta-tag" id="m-gpu">0–100% · 28s</span>
+          <span class="card-meta-tag" id="m-gpu">0–100%</span>
           <div>
             <div class="hero-num-row">
               <span class="hero-val" id="v-gpu">0</span>
@@ -862,12 +879,12 @@
             </div>
             <div class="card-sub" id="s-gpu">NVIDIA GB10</div>
           </div>
-          <div class="spark bounded" id="sp-gpu"></div>
+          <div class="gauge" id="sp-gpu" data-segments="20"></div>
         </article>
 
         <article class="card hero">
           <span class="card-title" id="t-mem">统一内存</span>
-          <span class="card-meta-tag" id="m-mem">0–100% · 28s</span>
+          <span class="card-meta-tag" id="m-mem">0–100%</span>
           <div>
             <div class="hero-num-row">
               <span class="hero-val" id="v-mem-pct">0</span>
@@ -876,7 +893,7 @@
             </div>
             <div class="card-sub" id="s-mem">GPU 分配 --</div>
           </div>
-          <div class="spark bounded" id="sp-mem"></div>
+          <div class="gauge" id="sp-mem" data-segments="20"></div>
         </article>
       </section>
 
@@ -888,7 +905,7 @@
             <div class="card-val" id="v-temp">-- °C</div>
             <div class="card-sub" id="s-temp">核心频率 -- MHz</div>
           </div>
-          <div class="spark bounded amber" id="sp-temp" data-points="16"></div>
+          <div class="gauge amber" id="sp-temp" data-segments="16"></div>
         </article>
 
         <article class="card">
@@ -897,7 +914,7 @@
             <div class="card-val" id="v-power">-- W</div>
             <div class="card-sub" id="s-power">统一内存架构</div>
           </div>
-          <div class="spark bounded" id="sp-power" data-points="16"></div>
+          <div class="gauge" id="sp-power" data-segments="16"></div>
         </article>
 
         <article class="card">
@@ -907,7 +924,7 @@
             <div class="card-val" id="v-cache">--</div>
             <div class="card-sub" id="s-cache">累计前缀缓存统计</div>
           </div>
-          <div class="spark bounded" id="sp-kv" data-points="16"></div>
+          <div class="gauge" id="sp-kv" data-segments="16"></div>
         </article>
 
         <article class="card">
@@ -916,7 +933,7 @@
             <div class="card-val" id="v-cpu">0%</div>
             <div class="card-sub" id="s-cpu">20 核心</div>
           </div>
-          <div class="spark bounded" id="sp-cpu" data-points="16"></div>
+          <div class="gauge" id="sp-cpu" data-segments="16"></div>
         </article>
 
         <article class="card">
