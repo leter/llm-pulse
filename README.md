@@ -1,13 +1,13 @@
 # LLM Pulse
 
-**Zero-config, minimalist real-time Web + TUI monitor for local LLM servers (`vLLM`, `SGLang`, `llama.cpp`, `Strata`, `Ollama`) and Linux GPUs — built and tested on NVIDIA DGX Spark (GB10 / Blackwell / ARM64 unified memory) and discrete NVIDIA GPUs.**
+**Zero-config, minimalist real-time Web + TUI monitor for local LLM servers (`vLLM`, `SGLang`, `llama.cpp`, `Strata`, `Ollama`, and OpenAI-compatible `/v1/models` endpoints) and Linux single/multi-GPUs — built and tested on NVIDIA DGX Spark (GB10 / Blackwell / ARM64 unified memory) and discrete NVIDIA GPUs.**
 
 English · [简体中文](README.zh-CN.md)
 
 ![LLM Pulse English Dashboard on NVIDIA DGX Spark GB10](docs/screenshot-en.png)
 
 <details>
-<summary>Preview: Live generation &amp; Chinese UI (50.7 tok/s on NVIDIA DGX Spark GB10)</summary>
+<summary>Preview: Chinese UI (press L or click EN / 中 anytime to switch)</summary>
 
 ![LLM Pulse Chinese Dashboard Live Generation](docs/screenshot-zh.png)
 
@@ -15,21 +15,21 @@ English · [简体中文](README.zh-CN.md)
 
 ## Why LLM Pulse?
 
-- **Built for NVIDIA DGX Spark (GB10) & discrete GPUs** — automatically detects **unified memory architectures** (NVIDIA DGX Spark GB10, Grace Blackwell, GH200 where `nvidia-smi` reports `Memory-Usage: Not Supported`) and **discrete VRAM GPUs** (GeForce RTX 20/30/40/50, A100, H100, L40S), on both `linux/arm64` and `linux/x86_64`.
-- **Zero-config auto-discovery** — scans local listening ports via `/proc/net/tcp{,6}` (no root, no `docker.sock` required) to discover both bare-metal host processes and Docker-mapped containers automatically.
-- **Multi-backend LLM telemetry** — live token throughput (`tok/s`), computed prefill speed, KV cache usage, prefix cache hit rate, speculative decoding acceptance, and recent request bursts across **vLLM**, **SGLang**, **llama.cpp (`llama-server`)**, **Strata**, and **Ollama**.
-- **Strata-inspired single-screen minimalism** — no Prometheus, no Grafana, no cluttered multi-tab noise. Everything fits cleanly on one screen in both the browser and terminal TUI.
-- **Instant EN / ZH bilingual toggle** — click `EN / 中`, press `L`, or append `?lang=en` / `?lang=zh` to the URL.
-- **Persistent token usage ledger (SQLite)** — tracks hourly prompt, cached, and output tokens across restarts; switch between **Today / Yesterday / 7D / 30D / All / Custom date range** and inspect per-model breakdowns (`GET /api/usage`).
-- **Tiny & secure** — ~30 MiB RAM footprint, self-hosted `JetBrains Mono` variable fonts (works 100% offline in LAN), strict CSP, loopback-only by default with CIDR allowlist support.
+- **Built for NVIDIA DGX Spark (GB10) & multi-GPU rigs** — automatically detects **unified memory architectures** (NVIDIA DGX Spark GB10, Grace Blackwell, GH200 where `nvidia-smi` reports `Memory-Usage: Not Supported`) and **single/multi discrete VRAM GPUs** (GeForce RTX 20/30/40/50, A100, H100, L40S) with aggregate + per-GPU switching (`G`), on both `linux/arm64` and `linux/x86_64`.
+- **Zero-config auto-discovery + standby awareness** — scans local listening ports via `/proc/net/tcp{,6}` (no root, no `docker.sock` required) across host processes and Docker containers; remembers recently seen on-demand models (e.g., ASR/OCR engines) as subtle standby chips for 7 days and upgrades generic OpenAI `/v1/models` services automatically if native `/metrics` appears.
+- **Multi-backend LLM telemetry & TTFT** — live decode/prefill `tok/s`, rolling 5-minute **TTFT (P50 / P95)**, KV cache usage, prefix cache hit rate, speculative decoding acceptance, and live request bursts across **vLLM**, **SGLang**, **llama.cpp (`llama-server`)**, **Strata**, **Ollama**, and generic **OpenAI-compatible** servers.
+- **Strata-inspired single-screen minimalism** — crisp horizontal segmented `0–100%` capacity gauges, flowing wavy status bar, and live throughput sparklines — no Prometheus, no Grafana, no clutter. Fits on one screen in both browser and terminal TUI (`80×24` ready).
+- **Persistent token ledger, daily trends & CSV/JSON export (SQLite)** — tracks hourly prompt, cached, and output tokens across restarts; switch between **Today / Yesterday / 7D / 30D / All / Custom date range**, view **By Model** or **Daily Trend** tables, and export via `CSV` / `JSON` (`/api/usage/export`).
+- **Threshold alerts & optional Webhook** — restrained alert banner for sustained GPU temperature, KV saturation, high memory pressure, or engine drops, with optional non-blocking webhook notifications.
+- **Instant EN / ZH bilingual toggle & offline-ready** — ~30 MiB RAM footprint, self-hosted `JetBrains Mono` variable fonts, strict CSP, loopback-only by default with CIDR allowlist.
 
 ## Supported Hardware & Engines
 
 | Category | Supported |
 | --- | --- |
 | **Unified Memory SoCs** | NVIDIA DGX Spark (**GB10 / Blackwell / ARM64**), NVIDIA GH200 / Grace Hopper |
-| **Discrete GPUs** | NVIDIA GeForce RTX 20 / 30 / 40 / 50 series, Tesla / A100 / H100 / L40S (via NVML) |
-| **LLM Inference Engines** | **vLLM**, **SGLang**, **llama.cpp** (`llama-server --metrics`), **Strata**, **Ollama** |
+| **Discrete GPUs** | Single & Multi-GPU NVIDIA GeForce RTX 20 / 30 / 40 / 50, A100 / H100 / L40S (via NVML) |
+| **Inference Engines** | **vLLM**, **SGLang**, **llama.cpp** (`llama-server --metrics`), **Strata**, **Ollama**, generic **OpenAI `/v1/models`** |
 | **OS / Architecture** | Linux `x86_64` and `arm64` (`aarch64`), Python 3.10+ |
 
 ---
