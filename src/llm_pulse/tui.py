@@ -52,13 +52,13 @@ WAVE_CHARS = "⣀⡠⠤⠔⠊⠉⠑⠢⠤⢄"
 # Crisp 3-row heavy box-drawing numerals (each glyph has fixed width per row)
 BIG_GLYPHS: dict[str, tuple[str, str, str]] = {
     "0": ("┏━┓", "┃ ┃", "┗━┛"),
-    "1": (" ━┓", "  ┃", "  ╹"),
+    "1": ("╺┓ ", " ┃ ", "╺┻╸"),
     "2": ("╺━┓", "┏━┛", "┗━╸"),
     "3": ("╺━┓", " ━┫", "╺━┛"),
     "4": ("╻ ╻", "┗━┫", "  ╹"),
     "5": ("┏━╸", "┗━┓", "╺━┛"),
     "6": ("┏━╸", "┣━┓", "┗━┛"),
-    "7": ("╺━┓", "  ┃", "  ╹"),
+    "7": ("━━┓", "  ┃", "  ╹"),
     "8": ("┏━┓", "┣━┫", "┗━┛"),
     "9": ("┏━┓", "┗━┫", "╺━┛"),
     ".": (" ", " ", "▄"),
@@ -377,10 +377,10 @@ def build_view(
     if eng is None and engines:
         eng = next((e for e in engines if e.get("role") == "main"), engines[0])
 
-    # Header line 1
+    # Header line 1 (right column auto-sized with no_wrap so [LIVE]/[实时] never wraps)
     hdr = Table.grid(expand=True)
-    hdr.add_column(justify="left", ratio=3)
-    hdr.add_column(justify="right", ratio=1)
+    hdr.add_column(justify="left", ratio=1, no_wrap=True, overflow="ellipsis")
+    hdr.add_column(justify="right", no_wrap=True)
 
     left_h = Text()
     left_h.append(c["brand"], style=f"bold {GREEN}")
@@ -464,7 +464,7 @@ def build_view(
     wave_pct = max(12.0, min(100.0, float(gpu.get("util_pct") or kv_pct or 100.0))) if is_busy else 0.0
     state_bar = wave_bar(
         wave_pct,
-        width=max(24, term_w),
+        width=max(20, term_w - 2),
         color=AMBER if state == "Queued" else GREEN,
         flowing=(is_busy and not paused),
         phase=phase,
@@ -627,8 +627,8 @@ def build_view(
         ),
     )
 
-    # Bottom split: left sleek capacity bars (full column width!) + right bursts/engines table
-    left_bar_w = max(22, int(term_w * 10 / 24) - 4)
+    # Bottom split: left sleek capacity bars + right bursts/engines table
+    left_bar_w = max(20, int(term_w * 9 / 24) - 4)
 
     def _bar_header(label: str, pct_str: str, meta_str: str, label_style: str, pct_style: str) -> Table:
         row = Table.grid(expand=True)
@@ -694,7 +694,7 @@ def build_view(
             st_style = f"bold {AMBER}" if raw_st == "Live" else (GREEN if raw_st == "Done" else RED)
             rtbl.add_row(
                 Text(clean(r.get("time"), 10), style=TEXT),
-                Text(clean(r.get("model"), 18), style=TEXT),
+                Text(clean(r.get("model"), 15), style=TEXT),
                 Text(st_disp, style=st_style),
                 Text(fmt_num(r.get("prompt")), style=TEXT),
                 Text(fmt_num(r.get("output")), style=TEXT),
@@ -722,8 +722,8 @@ def build_view(
         right_panel = Group(Text(c["tbl_engines"], style=f"bold {GREEN}"), etbl)
 
     bottom = Table.grid(expand=True, padding=(0, 2))
-    bottom.add_column(ratio=10)
-    bottom.add_column(ratio=14)
+    bottom.add_column(ratio=9)
+    bottom.add_column(ratio=15)
     bottom.add_row(left_bars, right_panel)
 
     footer = Text()
